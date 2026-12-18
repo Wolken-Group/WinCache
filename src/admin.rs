@@ -78,6 +78,11 @@ fn secure_headers(
         .header(header::REFERRER_POLICY, "no-referrer")
         .header("x-frame-options", "DENY")
         .header("cross-origin-opener-policy", "same-origin")
+        .header("cross-origin-resource-policy", "same-origin")
+        .header(
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+        )
 }
 
 fn json_response(secure: bool, code: u16, v: &Value, cookie: Option<String>) -> Response<Body> {

@@ -39,6 +39,12 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 RestrictRealtime=yes
 LockPersonality=yes
+RestrictSUIDSGID=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
+UMask=0027
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 # Daten, Cache und Updates liegen unter /var/lib/wincache. Anderer Cache-Pfad:
