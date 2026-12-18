@@ -17,6 +17,8 @@ use hyper::{
     body::{Frame, Incoming},
     header, HeaderMap, Method, Request, Response,
 };
+use md5::Md5;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     convert::Infallible,
@@ -143,6 +145,60 @@ fn resize(sem: &Semaphore, cur: &AtomicU32, new: u32) {
     } else if new < old {
         sem.forget_permits((old - new) as usize);
     }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// MD5, die der Ursprung für genau diese Antwort mitliefert (`Content-MD5` einer vollständigen 200-Antwort, bzw.
+/// `x-ms-blob-content-md5`, wenn der Slice das ganze Objekt ist). Bei Teilantworten wäre der Wert nicht eindeutig zuzuordnen.
+fn upstream_md5(h: &HeaderMap, status: u16, expect: u64, n: u64, total: u64) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let whole = n == 0 && expect == total;
+    let v = if status == 200 {
+        h.get("content-md5")
+    } else if whole {
+        h.get("x-ms-blob-content-md5")
+            .or_else(|| h.get("content-md5"))
+    } else {
+        None
+    }?;
+    let b = base64::engine::general_purpose::STANDARD
+        .decode(v.to_str().ok()?.trim())
+        .ok()?;
+    (b.len() == 16).then_some(b)
+}
+
+/// Prüft eine Slice-Datei gegen die gespeicherte SHA-256-Summe. Fehlt die Summe (Slice aus einer älteren Version),
+/// wird sie jetzt nachgetragen. `false` heißt: Inhalt weicht ab.
+async fn verify_slice(store: &Store, key: &str, gen: &str, n: u64) -> io::Result<bool> {
+    let path = store.slice_path(key, gen, n);
+    let sum_path = store.sum_path(key, gen, n);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut f = std::fs::File::open(&path)?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let r = f.read(&mut buf)?;
+            if r == 0 {
+                break;
+            }
+            h.update(&buf[..r]);
+        }
+        let got = hex(&h.finalize());
+        match std::fs::read_to_string(&sum_path) {
+            Ok(want) => Ok(want.trim() == got),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::write(&sum_path, &got)?;
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 fn parse_content_range(h: &HeaderMap) -> Option<(u64, u64, u64)> {
@@ -326,6 +382,7 @@ impl App {
         rb.send().await.context("Upstream-Anfrage fehlgeschlagen")
     }
 
+    #[allow(clippy::too_many_arguments)]
     /// Antwort des Ursprungsservers in eine Slice-Datei schreiben (atomar per Umbenennen).
     async fn write_slice(
         &self,
@@ -333,14 +390,18 @@ impl App {
         key: &str,
         gen: &str,
         n: u64,
+        total: u64,
         resp: reqwest::Response,
         expect: u64,
     ) -> Result<()> {
+        let expect_md5 = upstream_md5(resp.headers(), resp.status().as_u16(), expect, n, total);
         let path = self.store.slice_path(key, gen, n);
         fs::create_dir_all(path.parent().unwrap()).await?;
         let part = path.with_extension("part");
         let mut w = BufWriter::with_capacity(1 << 20, fs::File::create(&part).await?);
         let mut got = 0u64;
+        let mut sha = Sha256::new();
+        let mut md5 = expect_md5.as_ref().map(|_| Md5::new());
         let mut stream = resp.bytes_stream();
         let result: Result<()> = async {
             while let Some(chunk) = stream.next().await {
@@ -349,11 +410,22 @@ impl App {
                 if got > expect {
                     bail!("Upstream lieferte mehr Daten als angefordert");
                 }
+                sha.update(&chunk);
+                if let Some(m) = md5.as_mut() {
+                    m.update(&chunk);
+                }
                 w.write_all(&chunk).await?;
             }
             w.flush().await?;
             if got != expect {
                 bail!("Slice unvollständig: {got} von {expect} Bytes");
+            }
+            if let (Some(m), Some(want)) = (md5.take(), expect_md5.as_ref()) {
+                if m.finalize().as_slice() != want.as_slice() {
+                    bail!(
+                        "Prüfsumme (MD5) der Upstream-Antwort stimmt nicht mit dem Header überein"
+                    );
+                }
             }
             Ok(())
         }
@@ -365,6 +437,9 @@ impl App {
             self.metrics.upstream(host, got);
             return Err(e);
         }
+        // Summe zuerst, dann die Slice-Datei: ein Slice ohne Summe wird beim ersten Lesen nachgetragen
+        let sum_path = self.store.sum_path(key, gen, n);
+        fs::write(&sum_path, hex(&sha.finalize())).await?;
         fs::rename(&part, &path).await?;
         self.metrics.upstream(host, got);
         self.metrics.cache_bytes.fetch_add(got, Relaxed);
@@ -422,7 +497,7 @@ impl App {
             last_modified: header_string(&h, header::LAST_MODIFIED),
         };
         let is_new = self.store.load_meta(key).await.is_none();
-        self.write_slice(host, key, &meta.gen, 0, resp, total.min(slice))
+        self.write_slice(host, key, &meta.gen, 0, total, resp, total.min(slice))
             .await?;
         self.store.save_meta(key, &meta).await?;
         if is_new {
@@ -510,7 +585,7 @@ impl App {
                 }
                 bail!("unerwartete Upstream-Antwort {st} für Slice {n}");
             }
-            self.write_slice(&meta.host, key, &meta.gen, n, resp, expect)
+            self.write_slice(&meta.host, key, &meta.gen, n, meta.total, resp, expect)
                 .await
         }
         .await;
@@ -793,6 +868,14 @@ fn slice_stream(
     async_stream::try_stream! {
         for n in (start / meta.slice)..=(end / meta.slice) {
             let path = app.store.slice_path(&key, &meta.gen, n);
+            // Vor dem Ausliefern prüfen; ein beschädigter Slice wird verworfen und neu geladen (nur Slices auf der Platte)
+            if app.store.slice_exists(&key, &meta.gen, n).await
+                && !verify_slice(&app.store, &key, &meta.gen, n).await.unwrap_or(false)
+            {
+                tracing::warn!("Slice {n} von {}{} ist beschädigt und wird neu geladen", meta.host, meta.path);
+                let _ = fs::remove_file(&path).await;
+                let _ = fs::remove_file(app.store.sum_path(&key, &meta.gen, n)).await;
+            }
             // Direkt öffnen: bei Treffern spart das den Extra-Zugriff auf das Dateisystem je Slice
             let mut f = match fs::File::open(&path).await {
                 Ok(f) => f,
@@ -915,6 +998,40 @@ mod tests {
         assert_eq!(r, "P1=1&P2=x");
         let (o, r) = split_query(None);
         assert!(o.is_none() && r.is_empty());
+    }
+
+    #[test]
+    fn md5_header_only_when_unambiguous() {
+        use base64::Engine;
+        let mut h = HeaderMap::new();
+        let md5 = base64::engine::general_purpose::STANDARD.encode([7u8; 16]);
+        h.insert("content-md5", md5.parse().unwrap());
+        assert_eq!(upstream_md5(&h, 200, 10, 0, 10), Some(vec![7u8; 16]));
+        // Teilantwort: Wert nicht eindeutig zuzuordnen
+        assert_eq!(upstream_md5(&h, 206, 10, 1, 100), None);
+        let mut h = HeaderMap::new();
+        h.insert("x-ms-blob-content-md5", md5.parse().unwrap());
+        assert_eq!(upstream_md5(&h, 206, 10, 0, 10), Some(vec![7u8; 16]));
+        assert_eq!(upstream_md5(&h, 206, 10, 0, 100), None);
+        h.insert("content-md5", "kaputt".parse().unwrap());
+        assert_eq!(upstream_md5(&h, 200, 10, 0, 10), None);
+    }
+
+    #[tokio::test]
+    async fn slice_verification_detects_corruption() {
+        let dir = std::env::temp_dir().join(format!("wc-verify-{}", now_millis()));
+        let store = Store::new(dir.clone());
+        let key = Store::key("h", "/p");
+        let sp = store.slice_path(&key, "g", 0);
+        std::fs::create_dir_all(sp.parent().unwrap()).unwrap();
+        std::fs::write(&sp, b"hello").unwrap();
+        // ohne Summe: wird nachgetragen
+        assert!(verify_slice(&store, &key, "g", 0).await.unwrap());
+        assert!(store.sum_path(&key, "g", 0).exists());
+        assert!(verify_slice(&store, &key, "g", 0).await.unwrap());
+        std::fs::write(&sp, b"hellp").unwrap();
+        assert!(!verify_slice(&store, &key, "g", 0).await.unwrap());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

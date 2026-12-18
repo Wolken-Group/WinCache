@@ -178,6 +178,11 @@ impl Store {
         self.obj_dir(key).join(gen).join(format!("s{n}"))
     }
 
+    /// Datei mit der SHA-256-Summe (hex) eines Slices, liegt neben der Slice-Datei
+    pub fn sum_path(&self, key: &str, gen: &str, n: u64) -> PathBuf {
+        self.obj_dir(key).join(gen).join(format!("s{n}.sum"))
+    }
+
     pub async fn slice_exists(&self, key: &str, gen: &str, n: u64) -> bool {
         fs::try_exists(self.slice_path(key, gen, n))
             .await
@@ -289,7 +294,7 @@ impl Store {
                             .filter(|e| {
                                 let n = e.file_name();
                                 let n = n.to_string_lossy();
-                                n.starts_with('s') && !n.ends_with(".part")
+                                n.starts_with('s') && !n.ends_with(".part") && !n.ends_with(".sum")
                             })
                             .count() as u64;
                     }

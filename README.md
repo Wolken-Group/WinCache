@@ -220,6 +220,13 @@ Ohne `.deb`-Installation (z. B. Start aus dem Quelltext) fehlt der Helfer: Updat
 Clients, die gerade vom Cache laden, setzen ihre Downloads nach dem kurzen Neustart per Range-Anfrage fort bzw. fallen auf das
 Microsoft-CDN zurück.
 
+### Integrität der Cache-Objekte
+
+Beim Ablegen berechnet WinCache für jeden Slice eine SHA-256-Summe (`sN.sum`) und prüft sie vor jeder Auslieferung. Weicht der
+Inhalt ab (Plattenfehler, Manipulation), wird der Slice verworfen und neu vom Ursprung geladen. Liefert der Ursprung für die Antwort
+eine eindeutig zuordenbare MD5 (`Content-MD5` bei vollständigen Antworten, `x-ms-blob-content-md5` bei Objekten in einem Slice), wird
+sie beim Laden geprüft; bei Abweichung wird nichts abgelegt. Slices aus älteren Versionen erhalten ihre Summe beim ersten Lesen.
+
 ### Sicherheit
 
 - **Wer Administrator ist, kann Software als root bzw. `SYSTEM` installieren lassen** (Repository ändern, Update auslösen). Die
