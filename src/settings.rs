@@ -172,7 +172,7 @@ fn clean_list(list: &[String], what: &str, max: usize) -> Result<Vec<String>> {
         if t.is_empty() {
             continue;
         }
-        if t.len() > 256 || t.chars().any(|c| c.is_control()) {
+        if t.len() > 256 || t.chars().any(char::is_control) {
             bail!("{what}: ungültiger Eintrag");
         }
         if !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
@@ -367,12 +367,12 @@ impl Snapshot {
     fn build(s: Settings, update_token: Option<String>, update_proxy: String, rev: u64) -> Self {
         let allowed = DEFAULT_ALLOWED
             .iter()
-            .map(|x| x.to_string())
+            .map(std::string::ToString::to_string)
             .chain(s.allow_hosts.iter().cloned())
             .collect();
         let bypass = DEFAULT_BYPASS
             .iter()
-            .map(|x| x.to_string())
+            .map(std::string::ToString::to_string)
             .chain(s.bypass_hosts.iter().cloned())
             .collect();
         Self {

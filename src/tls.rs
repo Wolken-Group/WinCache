@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::{
     net::IpAddr,
     sync::{Arc, RwLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio_rustls::TlsAcceptor;
 
@@ -215,8 +215,7 @@ fn name_to_string(n: &x509_parser::x509::X509Name<'_>) -> String {
     n.iter_common_name()
         .next()
         .and_then(|c| c.as_str().ok())
-        .map(str::to_string)
-        .unwrap_or_else(|| n.to_string())
+        .map_or_else(|| n.to_string(), str::to_string)
 }
 
 fn describe(der: &[u8], source: &str, chain_len: usize) -> Result<CertInfo> {
@@ -246,10 +245,7 @@ fn describe(der: &[u8], source: &str, chain_len: usize) -> Result<CertInfo> {
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(":");
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now = crate::util::now_secs_i64();
     let not_after = c.validity().not_after.timestamp();
     Ok(CertInfo {
         subject: name_to_string(c.subject()),
@@ -441,10 +437,7 @@ pub fn generate_self_signed(names: &[String], days: u32) -> Result<Loaded> {
     dn.push(rcgen::DnType::CommonName, names[0].clone());
     dn.push(rcgen::DnType::OrganizationName, "WinCache");
     params.distinguished_name = dn;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now = crate::util::now_secs_i64();
     let (y1, m1, d1) = ymd(now - 86_400);
     let (y2, m2, d2) = ymd(now + i64::from(days) * 86_400);
     params.not_before = rcgen::date_time_ymd(y1 as i32, m1, d1);

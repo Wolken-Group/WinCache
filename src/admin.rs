@@ -8,12 +8,12 @@
 use crate::{
     auth::{Role, Session, COOKIE_NAME},
     config::VERSION,
-    metrics::now_secs,
     proxy::{empty, full, App, Body},
     settings::{Snapshot, DEFAULT_ALLOWED, DEFAULT_BYPASS},
     statsq::{self, range, Range, ReqFilter},
     store::Store,
     tls,
+    util::now_secs,
 };
 use anyhow::anyhow;
 use http_body_util::{BodyExt, Limited};
@@ -187,7 +187,7 @@ fn same_origin(h: &HeaderMap) -> bool {
     }
     if let Some(o) = header_str(h, header::ORIGIN) {
         let host = header_str(h, header::HOST).unwrap_or("");
-        let o_host = o.split_once("://").map(|(_, r)| r).unwrap_or(o);
+        let o_host = o.split_once("://").map_or(o, |(_, r)| r);
         if o_host != host {
             return false;
         }
@@ -530,7 +530,7 @@ async fn login(
 // ---------------------------------------------------------------------------
 
 fn range_of(q: &HashMap<String, String>, default: &str) -> Range {
-    range(q.get("range").map(String::as_str).unwrap_or(default))
+    range(q.get("range").map_or(default, String::as_str))
         .or_else(|| range(default))
         .unwrap()
 }
@@ -797,7 +797,10 @@ async fn route(
                         .collect()
                 })
                 .unwrap_or_default();
-            let days = body.get("days").and_then(|d| d.as_u64()).unwrap_or(825) as u32;
+            let days = body
+                .get("days")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(825) as u32;
             let loaded =
                 tokio::task::spawn_blocking(move || tls::generate_self_signed(&names, days))
                     .await
@@ -854,8 +857,7 @@ async fn overview(app: &Arc<App>, snap: &Snapshot) -> Value {
     let flush_err = m.last_flush_error.lock().unwrap().clone();
     let db_ok = tokio::time::timeout(Duration::from_secs(3), app.db.get())
         .await
-        .map(|r| r.is_ok())
-        .unwrap_or(false);
+        .is_ok_and(|r| r.is_ok());
     let listeners = app.listeners.lock().unwrap().clone();
     let upd = app.updater.view();
     json!({
@@ -906,7 +908,7 @@ async fn cache_objects(app: &Arc<App>, q: &HashMap<String, String>, page: i64) -
         })
         .collect();
     let desc = q.get("dir").map(String::as_str) != Some("asc");
-    match q.get("sort").map(String::as_str).unwrap_or("access") {
+    match q.get("sort").map_or("access", String::as_str) {
         "size" => items.sort_by_key(|o| o.disk_bytes),
         "total" => items.sort_by_key(|o| o.total),
         "fetched" => items.sort_by_key(|o| o.fetched_at),
@@ -975,7 +977,10 @@ async fn save_settings(
     who: &Who,
     body: Map<String, Value>,
 ) -> ApiResult {
-    let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let force = body
+        .get("force")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let patch = match body.get("settings") {
         Some(Value::Object(m)) => m.clone(),
         _ => return Err(ApiErr::bad("Es fehlen die zu ändernden Einstellungen.")),
@@ -1063,7 +1068,7 @@ async fn save_settings(
 
 /// Unverschlüsselte Anfrage auf dem HTTPS-Port: auf die https://-Adresse weiterleiten.
 pub async fn redirect_to_https(stream: &mut tokio::net::TcpStream, app: &App) {
-    let port = stream.local_addr().map(|a| a.port()).unwrap_or(443);
+    let port = stream.local_addr().map_or(443, |a| a.port());
     let mut buf = vec![0u8; 4096];
     let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
         Ok(Ok(n)) => n,

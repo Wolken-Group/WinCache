@@ -34,7 +34,7 @@ impl RotatingFile {
             fs::create_dir_all(dir)?;
         }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let size = file.metadata().map_or(0, |m| m.len());
         Ok(Self {
             path: path.to_owned(),
             file: Some(file),

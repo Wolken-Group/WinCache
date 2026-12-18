@@ -1,4 +1,4 @@
-use crate::metrics::now_secs;
+use crate::util::now_secs;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -128,8 +128,7 @@ pub struct Store {
 fn secs(t: io::Result<SystemTime>) -> u64 {
     t.ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn walk(dir: &Path, f: &mut dyn FnMut(&Path, &std::fs::Metadata)) {
@@ -302,12 +301,12 @@ impl Store {
                     gen: meta.as_ref().map(|m| m.gen.clone()),
                     host: meta.as_ref().map(|m| m.host.clone()).unwrap_or_default(),
                     path: meta.as_ref().map(|m| m.path.clone()).unwrap_or_default(),
-                    total: meta.as_ref().map(|m| m.total).unwrap_or(0),
+                    total: meta.as_ref().map_or(0, |m| m.total),
                     disk_bytes: disk,
                     slices_cached,
-                    slices_total: meta.as_ref().map(|m| m.slice_count()).unwrap_or(0),
+                    slices_total: meta.as_ref().map_or(0, Meta::slice_count),
                     last_access,
-                    fetched_at: meta.as_ref().map(|m| m.fetched_at).unwrap_or(0),
+                    fetched_at: meta.as_ref().map_or(0, |m| m.fetched_at),
                     newest,
                 });
             }
