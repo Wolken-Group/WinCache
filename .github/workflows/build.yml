@@ -142,9 +142,9 @@ jobs:
           $match = "$($rsa.Thumbprint);wc-cng-ecdsa.test;$($capi.Thumbprint)"
 
           # Test-Programm bauen und für das Konto LOKALER DIENST in ein eigenes Verzeichnis kopieren
-          $out = cmd /c 'cargo test --locked --no-run 2>&1' | Out-String
+          $out = cmd /c 'cargo test --color never --locked --no-run 2>&1' | Out-String
           Write-Host $out
-          $m = [regex]::Match($out, 'Executable unittests src\\main\.rs \((?<p>[^)]+)\)')
+          $m = [regex]::Match($out, 'Executable\s+unittests src\\main\.rs \((?<p>[^)]+)\)')
           if (-not $m.Success) { throw 'Test-Programm nicht gefunden' }
           $work = 'C:\wc-ci'
           New-Item -ItemType Directory -Force -Path $work | Out-Null
