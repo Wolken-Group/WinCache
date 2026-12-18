@@ -359,4 +359,4 @@ tests/           Integrationstests und Mock-Server
 
 ---
 
-© Wolken-Group – Entwickelt mit Claude
+Copyright © 2026 Phillip Steffenhagen | bit-Systemberatung

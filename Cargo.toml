@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
 description = "WinCache - Caching-Server für Microsoft-Inhalte ohne Azure"
-authors = ["Wolken-Group"]
+authors = ["Phillip Steffenhagen | bit-Systemberatung"]
 repository = "https://github.com/Wolken-Group/WinCache"
 build = "build.rs"
 
@@ -52,7 +52,7 @@ strip = true
 [package.metadata.deb]
 name = "wincache"
 maintainer = "Wortburrito <Wortburrito@users.noreply.github.com>"
-copyright = "Wolken-Group - Entwickelt mit Claude"
+copyright = "Copyright © 2026 Phillip Steffenhagen | bit-Systemberatung"
 section = "net"
 priority = "optional"
 depends = "$auto, ca-certificates, adduser"

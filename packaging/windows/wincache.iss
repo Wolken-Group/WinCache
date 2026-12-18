@@ -1,4 +1,5 @@
 ﻿; WinCache - Inno-Setup-Skript
+; Copyright (c) 2026 Phillip Steffenhagen / bit-Systemberatung.
 ; Aufruf (CI): ISCC /DAppVersion=0.1.57 /DAppVersionNumeric=0.1.57.0 /DSourceExe=..\..\target\release\wincache.exe wincache.iss
 ; Stiller Aufruf (auch für das Update über das Web-Interface):
 ;   WinCache-Setup-<Version>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=setup.log
@@ -17,7 +18,7 @@
 #endif
 
 #define AppName "WinCache"
-#define Publisher "Wolken-Group"
+#define Publisher "Phillip Steffenhagen | bit-Systemberatung"
 #define RepoUrl "https://github.com/Wolken-Group/WinCache"
 #define TaskName "WinCache"
 #define RuleCache "WinCache Cache (TCP 80)"
@@ -34,8 +35,9 @@ AppPublisher={#Publisher}
 AppPublisherURL={#RepoUrl}
 AppSupportURL={#RepoUrl}/issues
 AppUpdatesURL={#RepoUrl}/releases
-AppCopyright=Copyright (C) {#Publisher} - Entwickelt mit Claude
-VersionInfoCopyright=Copyright (C) {#Publisher} - Entwickelt mit Claude
+AppCopyright=Copyright (c) 2026 {#Publisher}
+VersionInfoCopyright=Copyright (c) 2026 {#Publisher}
+VersionInfoCompany=bit-Systemberatung
 DefaultDirName={autopf}\{#AppName}
 DisableProgramGroupPage=yes
 OutputDir=..\..\dist

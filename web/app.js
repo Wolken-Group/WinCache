@@ -1,4 +1,5 @@
 'use strict';
+/* Copyright (c) 2026 Phillip Steffenhagen / bit-Systemberatung. */
 /* WinCache Web-Interface. Alle Texte aus Daten werden per textContent eingefügt (kein innerHTML). */
 
 // ---------------------------------------------------------------------------
@@ -516,7 +517,7 @@ function stopPage() {
 function footer() {
   return h('footer', {},
     h('span', {}, 'WinCache ', state.session ? state.session.version : ''),
-    h('span', {}, 'Entwickelt mit Claude'));
+    h('span', {}, '© 2026 Phillip Steffenhagen / bit-Systemberatung · Entwickelt mit Claude'));
 }
 
 function showLogin(notice) {
