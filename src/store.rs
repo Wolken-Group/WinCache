@@ -16,6 +16,32 @@ const META_SHARDS: usize = 64;
 const META_SHARD_CAP: usize = 2048;
 /// Zugriffszeit (mtime der meta.json) höchstens so oft auffrischen
 const TOUCH_EVERY_SECS: u64 = 300;
+/// So lange gilt ein Slice nach erfolgreicher Prüfung als geprüft (danach wird er beim nächsten Lesen erneut geprüft)
+const VERIFY_TTL: Duration = Duration::from_secs(6 * 3600);
+const VERIFY_SHARD_CAP: usize = 16_384;
+
+/// Merkt sich, welche Slices kürzlich geprüft wurden, damit Treffer nicht bei jedem Zugriff erneut gehasht werden.
+struct Verified {
+    shards: Vec<Mutex<HashMap<String, Instant>>>,
+}
+
+impl Verified {
+    fn new() -> Self {
+        Self {
+            shards: (0..META_SHARDS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
+        }
+    }
+
+    fn shard(&self, key: &str) -> &Mutex<HashMap<String, Instant>> {
+        let i = key
+            .get(..2)
+            .and_then(|h| usize::from_str_radix(h, 16).ok())
+            .unwrap_or(0);
+        &self.shards[i % META_SHARDS]
+    }
+}
 
 struct Entry {
     meta: Arc<Meta>,
@@ -123,6 +149,7 @@ pub struct ObjInfo {
 pub struct Store {
     root: PathBuf,
     cache: Arc<MetaCache>,
+    verified: Arc<Verified>,
 }
 
 fn secs(t: io::Result<SystemTime>) -> u64 {
@@ -151,7 +178,38 @@ impl Store {
         Self {
             root,
             cache: Arc::new(MetaCache::new()),
+            verified: Arc::new(Verified::new()),
         }
+    }
+
+    fn verify_id(key: &str, gen: &str, n: u64) -> String {
+        format!("{key}/{gen}/{n}")
+    }
+
+    /// Wurde der Slice vor kurzem erfolgreich geprüft (oder gerade frisch geschrieben)?
+    pub fn recently_verified(&self, key: &str, gen: &str, n: u64) -> bool {
+        let sh = self.verified.shard(key).lock().unwrap();
+        sh.get(&Self::verify_id(key, gen, n))
+            .is_some_and(|t| t.elapsed() < VERIFY_TTL)
+    }
+
+    pub fn mark_verified(&self, key: &str, gen: &str, n: u64) {
+        let mut sh = self.verified.shard(key).lock().unwrap();
+        if sh.len() >= VERIFY_SHARD_CAP {
+            sh.retain(|_, t| t.elapsed() < VERIFY_TTL);
+            if sh.len() >= VERIFY_SHARD_CAP {
+                sh.clear();
+            }
+        }
+        sh.insert(Self::verify_id(key, gen, n), Instant::now());
+    }
+
+    pub fn unmark_verified(&self, key: &str, gen: &str, n: u64) {
+        self.verified
+            .shard(key)
+            .lock()
+            .unwrap()
+            .remove(&Self::verify_id(key, gen, n));
     }
 
     pub fn objects_dir(&self) -> PathBuf {

@@ -441,6 +441,7 @@ impl App {
         let sum_path = self.store.sum_path(key, gen, n);
         fs::write(&sum_path, hex(&sha.finalize())).await?;
         fs::rename(&part, &path).await?;
+        self.store.mark_verified(key, gen, n);
         self.metrics.upstream(host, got);
         self.metrics.cache_bytes.fetch_add(got, Relaxed);
         Ok(())
@@ -869,12 +870,18 @@ fn slice_stream(
         for n in (start / meta.slice)..=(end / meta.slice) {
             let path = app.store.slice_path(&key, &meta.gen, n);
             // Vor dem Ausliefern prüfen; ein beschädigter Slice wird verworfen und neu geladen (nur Slices auf der Platte)
-            if app.store.slice_exists(&key, &meta.gen, n).await
-                && !verify_slice(&app.store, &key, &meta.gen, n).await.unwrap_or(false)
+            // Kürzlich geprüfte oder frisch geschriebene Slices werden nicht erneut gehasht (spart Lesezugriffe und CPU).
+            if !app.store.recently_verified(&key, &meta.gen, n)
+                && app.store.slice_exists(&key, &meta.gen, n).await
             {
-                tracing::warn!("Slice {n} von {}{} ist beschädigt und wird neu geladen", meta.host, meta.path);
-                let _ = fs::remove_file(&path).await;
-                let _ = fs::remove_file(app.store.sum_path(&key, &meta.gen, n)).await;
+                if verify_slice(&app.store, &key, &meta.gen, n).await.unwrap_or(false) {
+                    app.store.mark_verified(&key, &meta.gen, n);
+                } else {
+                    tracing::warn!("Slice {n} von {}{} ist beschädigt und wird neu geladen", meta.host, meta.path);
+                    app.store.unmark_verified(&key, &meta.gen, n);
+                    let _ = fs::remove_file(&path).await;
+                    let _ = fs::remove_file(app.store.sum_path(&key, &meta.gen, n)).await;
+                }
             }
             // Direkt öffnen: bei Treffern spart das den Extra-Zugriff auf das Dateisystem je Slice
             let mut f = match fs::File::open(&path).await {
@@ -898,7 +905,7 @@ fn slice_stream(
             let from = start.max(s_start) - s_start;
             let to = end.min(s_end) - s_start;
             f.seek(SeekFrom::Start(from)).await?;
-            let mut rs = ReaderStream::with_capacity(f.take(to - from + 1), 128 * 1024);
+            let mut rs = ReaderStream::with_capacity(f.take(to - from + 1), 512 * 1024);
             while let Some(chunk) = rs.next().await {
                 yield chunk.inspect_err(|_| failed.store(true, Relaxed))?;
             }
