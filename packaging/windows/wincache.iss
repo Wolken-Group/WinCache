@@ -124,6 +124,11 @@ var
   DbPage: TInputQueryWizardPage;
   DbConfigured: Boolean;
 
+{ Umgebungsvariable des Installationsprozesses setzen (Kindprozesse erben sie): So steht das Kennwort weder auf der
+  Kommandozeile noch in einer Datei. }
+function SetEnvironmentVariableW(Name, Value: String): Longint;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
 function DataDirPath(): String;
 begin
   Result := ExpandConstant('{commonappdata}\{#AppName}');
@@ -165,23 +170,25 @@ begin
 end;
 
 { Richtet die Datenbank ein: prüft die Verbindung, legt das Schema an und speichert die Zugangsdaten verschlüsselt.
-  Das Kennwort wird über eine Datei übergeben, nicht über die Kommandozeile. }
-function SetupDatabase(const Exe, Host, Port, Name, User, Password, Ssl: String; var Output: String): Boolean;
+  Das Kennwort wird über die Umgebungsvariable WINCACHE_DB_PASSWORD übergeben, nicht über die Kommandozeile. }
+function SetupDatabase(const Exe, Host, Port, Name, User, Password, PwFile, Ssl: String; var Output: String): Boolean;
 var
-  PwFile, LogFile, Params: String;
+  LogFile, Params: String;
   Code: Integer;
   Text: AnsiString;
 begin
-  PwFile := ExpandConstant('{tmp}\wincache-dbpw.txt');
   LogFile := ExpandConstant('{tmp}\wincache-dbsetup.log');
   DeleteFile(LogFile);
-  SaveStringToUTF8File(PwFile, Password, False);
+  SetEnvironmentVariableW('WINCACHE_DB_PASSWORD', Password);
   Params := '--data-dir "' + DataDirPath() + '" db-setup --host "' + Host + '" --port ' + Port +
-    ' --database "' + Name + '" --user "' + User + '" --sslmode ' + Ssl + ' --password-file "' + PwFile + '"';
+    ' --database "' + Name + '" --user "' + User + '" --sslmode ' + Ssl;
+  { Kennwortdatei (stiller Modus): wincache.exe liest sie selbst (UTF-8, mit oder ohne BOM, erste Zeile) }
+  if PwFile <> '' then
+    Params := Params + ' --password-file "' + PwFile + '"';
   Code := -1;
   if not Exec(ExpandConstant('{sys}\cmd.exe'), '/S /C ""' + Exe + '" ' + Params + ' > "' + LogFile + '" 2>&1"', '', SW_HIDE, ewWaitUntilTerminated, Code) then
     Code := -1;
-  DeleteFile(PwFile);
+  SetEnvironmentVariableW('WINCACHE_DB_PASSWORD', '');
   Output := '';
   if LoadStringFromFile(LogFile, Text) then
     Output := Trim(String(Text));
@@ -233,7 +240,7 @@ begin
       ExtractTemporaryFile('wincache-check.exe');
       Tmp := ExpandConstant('{tmp}\wincache-check.exe');
       if SetupDatabase(Tmp, Trim(DbPage.Values[0]), Trim(DbPage.Values[1]), Trim(DbPage.Values[2]), Trim(DbPage.Values[3]),
-           DbPage.Values[4], Trim(DbPage.Values[5]), Msg) then
+           DbPage.Values[4], '', Trim(DbPage.Values[5]), Msg) then
         DbConfigured := True
       else
       begin
@@ -257,8 +264,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Script, PwFile, DbPw, DbMsg: String;
-  PwText: AnsiString;
+  Script, PwFile, DbMsg: String;
 begin
   if CurStep <> ssPostInstall then
     Exit;
@@ -269,12 +275,9 @@ begin
   if (not FileExists(DbFilePath())) and WizardSilent then
   begin
     PwFile := ExpandConstant('{param:DBPASSWORDFILE|}');
-    DbPw := GetEnv('WINCACHE_DB_PASSWORD');
-    if (PwFile <> '') and LoadStringFromFile(PwFile, PwText) then
-      DbPw := Trim(String(PwText));
     if not SetupDatabase(ExpandConstant('{app}\wincache.exe'), ExpandConstant('{param:DBHOST|localhost}'),
          ExpandConstant('{param:DBPORT|5432}'), ExpandConstant('{param:DBNAME|wincache}'), ExpandConstant('{param:DBUSER|wincache}'),
-         DbPw, ExpandConstant('{param:DBSSL|prefer}'), DbMsg) then
+         GetEnv('WINCACHE_DB_PASSWORD'), PwFile, ExpandConstant('{param:DBSSL|prefer}'), DbMsg) then
       Log('Datenbank konnte nicht eingerichtet werden: ' + DbMsg);
   end;
 
