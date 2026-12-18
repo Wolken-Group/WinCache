@@ -172,7 +172,7 @@ pub fn load_target(data_dir: &Path, vault: &Vault, url_override: Option<&str>) -
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
+pub(crate) struct NoVerify(pub(crate) Arc<rustls::crypto::CryptoProvider>);
 
 impl rustls::client::danger::ServerCertVerifier for NoVerify {
     fn verify_server_cert(

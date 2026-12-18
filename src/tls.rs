@@ -6,7 +6,7 @@
 
 use crate::{
     db::{db_error_text, Db},
-    settings::{Hub, SECRET_TLS_KEY},
+    settings::{Hub, Settings, SECRET_TLS_KEY},
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -60,10 +60,34 @@ impl ResolvesServerCert for Resolver {
     }
 }
 
+/// Geprüftes, einsatzbereites Zertifikat samt Schlüssel
+#[derive(Clone)]
+pub struct Prepared {
+    key: Arc<CertifiedKey>,
+    pub info: CertInfo,
+    /// Erkennt Änderungen der Quelle (Dateistempel bzw. Fingerabdruck); leer beim Zertifikat aus dem Web-Interface
+    stamp: String,
+    pub warnings: Vec<String>,
+}
+
+/// Zustand der aktiven Quelle für die Anzeige
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct TlsStatus {
+    /// Quelle des aktiven Zertifikats: dashboard, files oder store
+    pub source: String,
+    /// Letzter Fehler beim (Neu-)Laden; das zuletzt geladene Zertifikat bleibt dabei in Betrieb
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
 pub struct TlsState {
     resolver: Arc<Resolver>,
     info: RwLock<Option<CertInfo>>,
     acceptor: TlsAcceptor,
+    /// Im Web-Interface hochgeladenes oder erzeugtes Zertifikat (liegt in der Datenbank)
+    dashboard: RwLock<Option<Prepared>>,
+    status: RwLock<TlsStatus>,
+    stamp: RwLock<String>,
 }
 
 impl TlsState {
@@ -81,6 +105,12 @@ impl TlsState {
             resolver,
             info: RwLock::new(None),
             acceptor: TlsAcceptor::from(Arc::new(cfg)),
+            dashboard: RwLock::new(None),
+            status: RwLock::new(TlsStatus {
+                source: "dashboard".into(),
+                ..TlsStatus::default()
+            }),
+            stamp: RwLock::new(String::new()),
         })
     }
 
@@ -92,17 +122,125 @@ impl TlsState {
         self.acceptor.clone()
     }
 
+    /// Das gerade verwendete Zertifikat
     pub fn info(&self) -> Option<CertInfo> {
         self.info.read().unwrap().clone()
     }
 
-    fn set(&self, key: Option<Arc<CertifiedKey>>, info: Option<CertInfo>) {
-        *self.resolver.cur.write().unwrap() = key;
-        *self.info.write().unwrap() = info;
+    /// Das im Web-Interface hinterlegte Zertifikat (auch wenn eine andere Quelle aktiv ist)
+    pub fn dashboard_info(&self) -> Option<CertInfo> {
+        self.dashboard
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.info.clone())
     }
 
-    /// Gespeichertes Zertifikat aus der Datenbank laden (beim Start).
+    pub fn status(&self) -> TlsStatus {
+        self.status.read().unwrap().clone()
+    }
+
+    /// Dieses Zertifikat ab sofort verwenden (`None` = keines).
+    fn activate(&self, source: &str, p: Option<Prepared>) {
+        let (key, info, stamp, warnings) = match p {
+            Some(p) => (Some(p.key), Some(p.info), p.stamp, p.warnings),
+            None => (None, None, String::new(), Vec::new()),
+        };
+        *self.resolver.cur.write().unwrap() = key;
+        *self.info.write().unwrap() = info;
+        *self.stamp.write().unwrap() = stamp;
+        *self.status.write().unwrap() = TlsStatus {
+            source: source.to_string(),
+            error: None,
+            warnings,
+        };
+    }
+
+    fn set_error(&self, e: Option<String>) {
+        self.status.write().unwrap().error = e;
+    }
+
+    /// Zertifikat laut Einstellungen vorbereiten, ohne es in Betrieb zu nehmen. `Ok(None)` = Quelle „Web-Interface“
+    /// ohne hinterlegtes Zertifikat.
+    pub async fn prepare(&self, s: &Settings) -> Result<Option<Prepared>> {
+        if s.tls_source == "dashboard" {
+            return Ok(self.dashboard.read().unwrap().clone());
+        }
+        let s = s.clone();
+        tokio::task::spawn_blocking(move || prepare_external(&s))
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(Some)
+    }
+
+    /// Nach einer Änderung der Einstellungen: vorbereitetes Zertifikat verwenden.
+    pub fn use_prepared(&self, s: &Settings, p: Option<Prepared>) {
+        self.activate(&s.tls_source, p);
+    }
+
+    /// Beim Start: Zertifikat der eingestellten Quelle laden. Fehler werden gemerkt und angezeigt.
+    pub async fn apply_settings(&self, s: &Settings) -> Result<()> {
+        match self.prepare(s).await {
+            Ok(p) => {
+                self.activate(&s.tls_source, p);
+                Ok(())
+            }
+            Err(e) => {
+                self.activate(&s.tls_source, None);
+                self.set_error(Some(format!("{e:#}")));
+                Err(e)
+            }
+        }
+    }
+
+    /// Regelmäßig aufgerufen: Hat sich die Datei oder das Zertifikat im Speicher geändert (Erneuerung), wird das neue
+    /// Zertifikat ohne Neustart übernommen. Bei Fehlern bleibt das bisherige in Betrieb. Gibt zurück, ob sich
+    /// geändert hat, ob überhaupt ein Zertifikat vorhanden ist.
+    pub async fn refresh(&self, s: &Settings) -> bool {
+        if s.tls_source == "dashboard" {
+            return false;
+        }
+        let had = self.has_cert();
+        match self.prepare(s).await {
+            Ok(Some(p)) => {
+                let same =
+                    self.status().source == s.tls_source && *self.stamp.read().unwrap() == p.stamp;
+                if same {
+                    if self.status().error.is_some() {
+                        self.set_error(None);
+                    }
+                } else {
+                    tracing::info!(
+                        "HTTPS-Zertifikat neu geladen: „{}“, gültig bis {}",
+                        p.info.subject,
+                        p.info.not_after
+                    );
+                    self.activate(&s.tls_source, Some(p));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if self.status().error.as_deref() != Some(&msg) {
+                    tracing::warn!("HTTPS-Zertifikat kann nicht geladen werden: {msg}");
+                    self.set_error(Some(msg));
+                }
+            }
+        }
+        had != self.has_cert()
+    }
+
+    /// Im Web-Interface hinterlegtes Zertifikat aus der Datenbank laden (beim Start).
     pub async fn load(&self, hub: &Hub, db: &Db) -> Result<()> {
+        let r = self.load_dashboard(hub, db).await;
+        let s = hub.get().s.clone();
+        if let Err(e) = self.apply_settings(&s).await {
+            tracing::warn!("HTTPS-Zertifikat der eingestellten Quelle nicht verwendbar: {e:#}");
+        }
+        r
+    }
+
+    async fn load_dashboard(&self, hub: &Hub, db: &Db) -> Result<()> {
         let c = db.get().await.map_err(|e| anyhow!("Datenbank: {e}"))?;
         let row = c
             .query_opt(
@@ -112,7 +250,7 @@ impl TlsState {
             .await
             .map_err(|e| anyhow!("{}", db_error_text(&e)))?;
         let Some(row) = row else {
-            self.set(None, None);
+            *self.dashboard.write().unwrap() = None;
             return Ok(());
         };
         let pem: String = row.get(0);
@@ -133,11 +271,16 @@ impl TlsState {
             key_der: der.to_vec(),
         };
         let (ck, info) = build(&loaded, &source)?;
-        self.set(Some(ck), Some(info));
+        *self.dashboard.write().unwrap() = Some(Prepared {
+            key: ck,
+            info,
+            stamp: String::new(),
+            warnings: Vec::new(),
+        });
         Ok(())
     }
 
-    /// Prüfen, speichern und sofort verwenden.
+    /// Prüfen, in der Datenbank speichern und (bei Quelle „Web-Interface“) sofort verwenden.
     pub async fn install(
         &self,
         hub: &Hub,
@@ -171,7 +314,16 @@ impl TlsState {
         )
         .await
         .map_err(|e| anyhow!("Speichern: {}", db_error_text(&e)))?;
-        self.set(Some(ck), Some(info.clone()));
+        let prepared = Prepared {
+            key: ck,
+            info: info.clone(),
+            stamp: String::new(),
+            warnings: Vec::new(),
+        };
+        *self.dashboard.write().unwrap() = Some(prepared.clone());
+        if hub.get().s.tls_source == "dashboard" {
+            self.activate("dashboard", Some(prepared));
+        }
         hub.poke();
         Ok(info)
     }
@@ -182,9 +334,280 @@ impl TlsState {
             .await
             .map_err(|e| anyhow!("{}", db_error_text(&e)))?;
         hub.secret_put(SECRET_TLS_KEY, None).await?;
-        self.set(None, None);
+        *self.dashboard.write().unwrap() = None;
+        if hub.get().s.tls_source == "dashboard" {
+            self.activate("dashboard", None);
+        }
         hub.poke();
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zertifikat aus Dateien
+// ---------------------------------------------------------------------------
+
+/// Größte zulässige PEM-Datei
+const MAX_PEM_FILE: u64 = 256 * 1024;
+
+fn io_message(path: &str, what: &str, e: &std::io::Error) -> anyhow::Error {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    match e.kind() {
+        NotFound => anyhow!("{what} „{path}“ wurde nicht gefunden"),
+        PermissionDenied => anyhow!(
+            "{what} „{path}“ darf vom WinCache-Dienstkonto nicht gelesen werden (Dateirechte bzw. Berechtigungen prüfen)"
+        ),
+        _ => anyhow!("{what} „{path}“ ist nicht lesbar: {e}"),
+    }
+}
+
+/// PEM-Datei lesen. Gibt Inhalt, Stempel (Änderungszeit und Größe) und Warnungen zurück. Für Dateien mit privatem
+/// Schlüssel gilt unter Unix: für „Andere“ zugängliche Dateien werden abgelehnt.
+fn read_pem_file(path: &str, what: &str, secret: bool) -> Result<(Vec<u8>, String, Vec<String>)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| io_message(path, what, &e))?;
+    let meta = f.metadata().map_err(|e| io_message(path, what, &e))?;
+    if !meta.is_file() {
+        bail!("{what} „{path}“ ist keine Datei");
+    }
+    if meta.len() > MAX_PEM_FILE {
+        bail!("{what} „{path}“ ist zu groß (höchstens 256 KiB)");
+    }
+    let mut warnings = Vec::new();
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o007 != 0 {
+            bail!(
+                "{what} „{path}“ ist für alle Benutzer des Rechners zugänglich (Rechte {mode:o}). Bitte die Rechte einschränken, z. B. chmod 640 und Gruppe des WinCache-Kontos"
+            );
+        }
+        if mode & 0o020 != 0 {
+            warnings.push(format!(
+                "{what} „{path}“ ist für die Gruppe schreibbar (Rechte {mode:o}); empfohlen: 640 oder 600"
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (secret, &mut warnings);
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    f.by_ref()
+        .take(MAX_PEM_FILE + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| io_message(path, what, &e))?;
+    let stamp = format!(
+        "{}:{}",
+        meta.modified()
+            .ok()
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos()),
+        meta.len()
+    );
+    Ok((data, stamp, warnings))
+}
+
+fn prepare_files(cert_path: &str, key_path: &str) -> Result<Prepared> {
+    let separate_key = !key_path.is_empty() && key_path != cert_path;
+    // Steht der Schlüssel in der Zertifikatsdatei, gilt für diese Datei die strenge Rechteprüfung.
+    let (cert, stamp1, mut warnings) = read_pem_file(cert_path, "Zertifikatsdatei", !separate_key)?;
+    let key = if separate_key {
+        let (k, stamp2, w) = read_pem_file(key_path, "Schlüsseldatei", true)?;
+        warnings.extend(w);
+        Some((k, stamp2))
+    } else {
+        None
+    };
+    let loaded = parse_pem(&cert, key.as_ref().map(|(k, _)| k.as_slice()))?;
+    let (ck, info) = build(&loaded, "PEM-Datei")?;
+    let stamp = format!(
+        "{stamp1}|{}",
+        key.as_ref().map(|(_, s)| s.as_str()).unwrap_or("")
+    );
+    Ok(Prepared {
+        key: ck,
+        info,
+        stamp,
+        warnings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zertifikat aus dem Windows-Zertifikatsspeicher
+// ---------------------------------------------------------------------------
+
+struct CertMeta {
+    subject: String,
+    issuer: String,
+    cn: String,
+    dns: Vec<String>,
+    ski: Option<Vec<u8>>,
+    aki: Option<Vec<u8>>,
+    not_before: i64,
+    not_after: i64,
+}
+
+fn cert_meta(der: &[u8]) -> Option<CertMeta> {
+    use x509_parser::extensions::{GeneralName, ParsedExtension};
+    let (_, c) = x509_parser::parse_x509_certificate(der).ok()?;
+    let mut dns = Vec::new();
+    let (mut ski, mut aki) = (None, None);
+    for e in c.extensions() {
+        match e.parsed_extension() {
+            ParsedExtension::SubjectAlternativeName(san) => {
+                for g in &san.general_names {
+                    if let GeneralName::DNSName(d) = g {
+                        dns.push(d.to_ascii_lowercase());
+                    }
+                }
+            }
+            ParsedExtension::SubjectKeyIdentifier(k) => ski = Some(k.0.to_vec()),
+            ParsedExtension::AuthorityKeyIdentifier(a) => {
+                aki = a.key_identifier.as_ref().map(|k| k.0.to_vec());
+            }
+            _ => {}
+        }
+    }
+    let cn = c
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|c| c.as_str().ok())
+        .unwrap_or("")
+        .to_string();
+    Some(CertMeta {
+        subject: c.subject().to_string(),
+        issuer: c.issuer().to_string(),
+        cn,
+        dns,
+        ski,
+        aki,
+        not_before: c.validity().not_before.timestamp(),
+        not_after: c.validity().not_after.timestamp(),
+    })
+}
+
+fn hex_lower(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Zertifikat nach Fingerabdruck (SHA-1 oder SHA-256, mit oder ohne Trennzeichen) oder Namen auswählen. Bei einem
+/// Namen (Common Name, DNS-Name oder Teil des Inhabers) gewinnt unter den gültigen Zertifikaten das mit dem
+/// spätesten Ablaufdatum; so wird eine erneuerte Ausgabe automatisch bevorzugt.
+pub fn pick_store_cert(certs: &[Vec<u8>], sel: &str, now: i64) -> Result<usize> {
+    // Aus der Windows-Zertifikatsverwaltung kopierte Fingerabdrücke enthalten oft unsichtbare Steuerzeichen.
+    let norm: String = sel
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && *c != ':'
+                && !matches!(*c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0xFEFF)
+        })
+        .collect();
+    let is_hash = matches!(norm.len(), 40 | 64) && norm.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_hash {
+        let want = norm.to_ascii_lowercase();
+        return certs
+            .iter()
+            .position(|d| {
+                if want.len() == 40 {
+                    hex_lower(&sha1::Sha1::digest(d)) == want
+                } else {
+                    hex_lower(&Sha256::digest(d)) == want
+                }
+            })
+            .ok_or_else(|| {
+                anyhow!("Im Zertifikatsspeicher (Eigene Zertifikate des Computers) gibt es kein Zertifikat mit privatem Schlüssel und diesem Fingerabdruck")
+            });
+    }
+    let q = sel.trim().to_lowercase();
+    let mut matches: Vec<(usize, CertMeta)> = certs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| cert_meta(d).map(|m| (i, m)))
+        .filter(|(_, m)| {
+            m.cn.to_lowercase() == q || m.dns.contains(&q) || m.subject.to_lowercase().contains(&q)
+        })
+        .collect();
+    if matches.is_empty() {
+        bail!("Im Zertifikatsspeicher (Eigene Zertifikate des Computers) gibt es kein Zertifikat mit privatem Schlüssel, das zu „{sel}“ passt");
+    }
+    matches.retain(|(_, m)| m.not_before <= now && now <= m.not_after);
+    matches
+        .into_iter()
+        .max_by_key(|(_, m)| m.not_after)
+        .map(|(i, _)| i)
+        .ok_or_else(|| anyhow!("Die Zertifikate zu „{sel}“ sind abgelaufen oder noch nicht gültig"))
+}
+
+/// Kette zum Zertifikat aus den übrigen Zertifikaten des Speichers aufbauen: Blatt zuerst, ohne Stammzertifikat.
+pub fn assemble_chain(leaf: &[u8], pool: &[Vec<u8>], now: i64) -> Vec<Vec<u8>> {
+    let mut chain = vec![leaf.to_vec()];
+    let mut cur = cert_meta(leaf);
+    for _ in 0..8 {
+        let Some(c) = cur.take() else { break };
+        if c.subject == c.issuer {
+            break;
+        }
+        let best = pool
+            .iter()
+            .filter(|d| !chain.contains(d))
+            .filter_map(|d| cert_meta(d).map(|m| (d, m)))
+            .filter(|(_, m)| m.subject == c.issuer)
+            .filter(|(_, m)| match (&c.aki, &m.ski) {
+                (Some(a), Some(s)) => a == s,
+                _ => true,
+            })
+            .max_by_key(|(_, m)| (m.not_before <= now && now <= m.not_after, m.not_after));
+        match best {
+            Some((d, m)) => {
+                chain.push(d.clone());
+                cur = Some(m);
+            }
+            None => break,
+        }
+    }
+    // Ein Stammzertifikat (selbstsigniert) am Ende gehört nicht in die gesendete Kette.
+    if chain.len() > 1 {
+        if let Some(m) = cert_meta(&chain[chain.len() - 1]) {
+            if m.subject == m.issuer {
+                chain.pop();
+            }
+        }
+    }
+    chain
+}
+
+fn prepare_store(sel: &str) -> Result<Prepared> {
+    let data = crate::winstore::read_store()?;
+    let now = crate::util::now_secs_i64();
+    let idx = pick_store_cert(&data.my, sel, now)?;
+    let leaf = &data.my[idx];
+    let chain = assemble_chain(leaf, &data.pool, now);
+    let key = crate::winstore::open_key(leaf)?;
+    let certs: Vec<CertificateDer<'static>> = chain
+        .iter()
+        .map(|c| CertificateDer::from(c.clone()))
+        .collect();
+    let ck = CertifiedKey::new(certs, key);
+    let info = describe(leaf, "Windows-Zertifikatsspeicher", chain.len())?;
+    let mut warnings = Vec::new();
+    if chain.len() == 1 && !info.self_signed {
+        warnings.push("Die Zwischenzertifikate wurden im Zertifikatsspeicher nicht gefunden; Clients bekommen nur das Serverzertifikat.".to_string());
+    }
+    Ok(Prepared {
+        key: Arc::new(ck),
+        stamp: format!("{}:{}", info.fingerprint, chain.len()),
+        info,
+        warnings,
+    })
+}
+
+fn prepare_external(s: &Settings) -> Result<Prepared> {
+    match s.tls_source.as_str() {
+        "files" => prepare_files(&s.tls_cert_file, &s.tls_key_file),
+        "store" => prepare_store(&s.tls_store_match),
+        other => bail!("Unbekannte Zertifikatsquelle „{other}“"),
     }
 }
 
@@ -528,5 +951,284 @@ mod tests {
         // zwei unabhängige selbstsignierte Zertifikate: Reihenfolge bleibt erhalten
         let o = order_chain(vec![a.chain[0].clone(), b.chain[0].clone()]);
         assert_eq!(o.len(), 2);
+    }
+
+    // --- Zertifikat aus Dateien ----------------------------------------------------------------
+
+    fn pem_of(l: &Loaded) -> (String, String) {
+        (
+            chain_to_pem(&l.chain),
+            format!(
+                "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+                B64.encode(&l.key_der)
+            ),
+        )
+    }
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("wc-tls-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_mode(path: &std::path::Path, data: &str, _mode: u32) {
+        std::fs::write(path, data).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(_mode)).unwrap();
+        }
+    }
+
+    #[test]
+    fn files_roundtrip_and_reload_stamp() {
+        let d = tmp_dir("files");
+        let l = generate_self_signed(&["datei.example".into()], 30).unwrap();
+        let (cert, key) = pem_of(&l);
+        let (cp, kp) = (d.join("cert.pem"), d.join("key.pem"));
+        write_mode(&cp, &cert, 0o644);
+        write_mode(&kp, &key, 0o600);
+        let (c, k) = (cp.to_str().unwrap(), kp.to_str().unwrap());
+        let p = prepare_files(c, k).unwrap();
+        assert_eq!(p.info.subject, "datei.example");
+        assert_eq!(p.info.source, "PEM-Datei");
+        assert!(p.warnings.is_empty());
+
+        // Erneuerung: neue Datei mit anderem Inhalt -> anderer Stempel
+        let l2 = generate_self_signed(&["datei.example".into(), "10.0.0.9".into()], 60).unwrap();
+        let (cert2, key2) = pem_of(&l2);
+        write_mode(&cp, &cert2, 0o644);
+        write_mode(&kp, &key2, 0o600);
+        let p2 = prepare_files(c, k).unwrap();
+        assert_ne!(p.stamp, p2.stamp);
+        assert_ne!(p.info.fingerprint, p2.info.fingerprint);
+
+        // Schlüssel in der Zertifikatsdatei
+        let both = d.join("both.pem");
+        write_mode(&both, &format!("{cert}{key}"), 0o600);
+        assert!(prepare_files(both.to_str().unwrap(), "").is_ok());
+        assert!(prepare_files(both.to_str().unwrap(), both.to_str().unwrap()).is_ok());
+
+        // Fehler: fehlende Datei, falscher Schlüssel, Verzeichnis
+        let e = prepare_files(d.join("fehlt.pem").to_str().unwrap(), k)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("nicht gefunden"), "{e}");
+        let (_, other_key) = pem_of(&generate_self_signed(&["x.example".into()], 5).unwrap());
+        write_mode(&kp, &other_key, 0o600);
+        let e = prepare_files(c, k).err().unwrap().to_string();
+        assert!(e.contains("gehört nicht zum Zertifikat"), "{e}");
+        let e = prepare_files(d.to_str().unwrap(), k)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("keine Datei"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_permissions_are_checked() {
+        let d = tmp_dir("perm");
+        let l = generate_self_signed(&["rechte.example".into()], 30).unwrap();
+        let (cert, key) = pem_of(&l);
+        let (cp, kp) = (d.join("cert.pem"), d.join("key.pem"));
+        write_mode(&cp, &cert, 0o644);
+        let (c, k) = (cp.to_str().unwrap(), kp.to_str().unwrap());
+        for mode in [0o644, 0o604, 0o666] {
+            write_mode(&kp, &key, mode);
+            let e = prepare_files(c, k).err().unwrap().to_string();
+            assert!(e.contains("für alle Benutzer"), "{mode:o}: {e}");
+        }
+        write_mode(&kp, &key, 0o640);
+        assert!(prepare_files(c, k).unwrap().warnings.is_empty());
+        write_mode(&kp, &key, 0o660);
+        assert_eq!(prepare_files(c, k).unwrap().warnings.len(), 1);
+        // Zertifikat und Schlüssel in einer Datei: die Datei wird wie ein Schlüssel behandelt
+        write_mode(&cp, &format!("{cert}{key}"), 0o644);
+        assert!(prepare_files(c, "").is_err());
+        write_mode(&cp, &format!("{cert}{key}"), 0o600);
+        assert!(prepare_files(c, "").is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // --- Auswahl im Zertifikatsspeicher ---------------------------------------------------------
+
+    fn sha1_colon(d: &[u8]) -> String {
+        sha1::Sha1::digest(d)
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
+    #[test]
+    fn store_pick_by_thumbprint_and_name() {
+        let a = generate_self_signed(&["cache.firma.example".into()], 30).unwrap();
+        let b = generate_self_signed(&["cache.firma.example".into()], 400).unwrap();
+        let c = generate_self_signed(&["anders.example".into(), "10.1.1.1".into()], 30).unwrap();
+        let certs = vec![a.chain[0].clone(), b.chain[0].clone(), c.chain[0].clone()];
+        let now = crate::util::now_secs_i64();
+
+        // SHA-1 mit Doppelpunkten, in Kleinbuchstaben mit Leerzeichen und mit unsichtbarem Zeichen aus der MMC
+        let t = sha1_colon(&certs[2]);
+        assert_eq!(pick_store_cert(&certs, &t, now).unwrap(), 2);
+        let t2 = format!("\u{200e}{}", t.replace(':', " ").to_lowercase());
+        assert_eq!(pick_store_cert(&certs, &t2, now).unwrap(), 2);
+        // SHA-256
+        let fp = describe(&certs[0], "x", 1).unwrap().fingerprint;
+        assert_eq!(pick_store_cert(&certs, &fp, now).unwrap(), 0);
+        assert!(pick_store_cert(&certs, &"00".repeat(20), now).is_err());
+
+        // Name: CN, SAN, Teil des Inhabers, Groß-/Kleinschreibung egal; das später ablaufende Zertifikat gewinnt
+        assert_eq!(
+            pick_store_cert(&certs, "cache.firma.example", now).unwrap(),
+            1
+        );
+        assert_eq!(
+            pick_store_cert(&certs, "CACHE.firma.EXAMPLE", now).unwrap(),
+            1
+        );
+        assert!(pick_store_cert(&certs, "10.1.1.1", now).is_err()); // IP-SAN wird nicht als Name gewertet
+        assert_eq!(pick_store_cert(&certs, "anders", now).unwrap(), 2);
+        assert!(pick_store_cert(&certs, "gibt-es-nicht", now)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("passt"));
+        // in der Zukunft sind alle abgelaufen, nur das 400-Tage-Zertifikat gilt noch nach 100 Tagen
+        let later = now + 100 * 86_400;
+        assert_eq!(
+            pick_store_cert(&certs, "cache.firma.example", later).unwrap(),
+            1
+        );
+        let much_later = now + 1000 * 86_400;
+        let e = pick_store_cert(&certs, "cache.firma.example", much_later)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("abgelaufen"), "{e}");
+        // nach Fingerabdruck wird auch ein abgelaufenes Zertifikat gewählt (bewusste Entscheidung des Administrators)
+        assert_eq!(pick_store_cert(&certs, &t, much_later).unwrap(), 2);
+    }
+
+    fn ca_signed(
+        cn: &str,
+        ca: bool,
+        issuer: Option<(&rcgen::CertificateParams, &rcgen::KeyPair)>,
+    ) -> (Vec<u8>, rcgen::CertificateParams, rcgen::KeyPair) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![cn.to_string()]).unwrap();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CommonName, cn);
+        params.distinguished_name = dn;
+        if ca {
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        }
+        let cert = match issuer {
+            None => params.self_signed(&key).unwrap(),
+            Some((ip, ik)) => {
+                let issuer = rcgen::Issuer::new(ip.clone(), ik);
+                params.signed_by(&key, &issuer).unwrap()
+            }
+        };
+        (cert.der().to_vec(), params, key)
+    }
+
+    #[test]
+    fn store_chain_is_built_without_root() {
+        let (root, rp, rk) = ca_signed("Test Root", true, None);
+        let (inter, ip, ik) = ca_signed("Test Zwischen", true, Some((&rp, &rk)));
+        let (leaf, _, _) = ca_signed("blatt.example", false, Some((&ip, &ik)));
+        let (other, _, _) = ca_signed("Fremd", true, None);
+        let now = crate::util::now_secs_i64();
+        let pool = vec![root.clone(), other, inter.clone(), leaf.clone()];
+        let chain = assemble_chain(&leaf, &pool, now);
+        assert_eq!(chain, vec![leaf.clone(), inter.clone()]);
+        // ohne Zwischenzertifikat im Speicher bleibt nur das Blatt
+        assert_eq!(
+            assemble_chain(&leaf, std::slice::from_ref(&root), now),
+            vec![leaf.clone()]
+        );
+        // selbstsigniertes Zertifikat: nur es selbst
+        assert_eq!(assemble_chain(&root, &pool, now), vec![root]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn store_source_unavailable_off_windows() {
+        assert!(prepare_store("x").is_err());
+    }
+
+    /// Vollständiger TLS-Handshake (1.3 und 1.2) gegen den Schlüsselsatz; der Client prüft die Signatur des Servers
+    /// mit dem öffentlichen Schlüssel des Zertifikats (die Vertrauenskette bleibt außer Acht).
+    async fn handshake(key: Arc<CertifiedKey>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let prov = crate::db::crypto_provider();
+        let resolver = Arc::new(Resolver {
+            cur: RwLock::new(Some(key)),
+        });
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(prov.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(resolver),
+        );
+        for v in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            let client_cfg = rustls::ClientConfig::builder_with_provider(prov.clone())
+                .with_protocol_versions(&[v])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(crate::db::NoVerify(prov.clone())))
+                .with_no_client_auth();
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let acceptor = TlsAcceptor::from(server_cfg.clone());
+            let server = tokio::spawn(async move {
+                let mut s = acceptor.accept(a).await.unwrap();
+                let mut buf = [0u8; 4];
+                s.read_exact(&mut buf).await.unwrap();
+                s.write_all(&buf).await.unwrap();
+                s.shutdown().await.ok();
+            });
+            let conn = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+            let name = rustls::pki_types::ServerName::try_from("irgendein.name.example").unwrap();
+            let mut c = conn.connect(name, b).await.unwrap();
+            c.write_all(b"ping").await.unwrap();
+            let mut back = [0u8; 4];
+            c.read_exact(&mut back).await.unwrap();
+            assert_eq!(&back, b"ping");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_with_certificate_from_files() {
+        let d = tmp_dir("hs");
+        let l = generate_self_signed(&["hs.example".into()], 30).unwrap();
+        let (cert, key) = pem_of(&l);
+        let (cp, kp) = (d.join("cert.pem"), d.join("key.pem"));
+        write_mode(&cp, &cert, 0o644);
+        write_mode(&kp, &key, 0o600);
+        let p = prepare_files(cp.to_str().unwrap(), kp.to_str().unwrap()).unwrap();
+        handshake(p.key).await;
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Nur in der Windows-CI: Zertifikate (Thumbprint oder Name, mit Semikolon getrennt) aus LocalMachine\My. Der
+    /// Schlüssel bleibt im Speicher; die Signatur kommt von CNG.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn handshake_with_windows_store_certificate() {
+        let Ok(list) = std::env::var("WINCACHE_TEST_STORE_MATCH") else {
+            return;
+        };
+        for sel in list.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let p = prepare_store(sel).unwrap_or_else(|e| panic!("{sel}: {e:#}"));
+            assert_eq!(p.info.source, "Windows-Zertifikatsspeicher");
+            handshake(p.key).await;
+        }
     }
 }

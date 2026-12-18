@@ -109,6 +109,7 @@ Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "install-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "apply-update.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "grant-cert-key.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 ; Kopie für die Prüfung der Datenbank-Verbindung im Assistenten (wird nicht installiert)

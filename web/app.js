@@ -1129,6 +1129,7 @@ function settingsSection(title, sub, fields, data, opts) {
     try {
       const r = await api('POST', '/settings', { body: { settings: patch, force: !!force } });
       state.settings = r;
+      if (Object.keys(patch).some((k) => k.startsWith('tls_'))) state.tls = await api('GET', '/tls');
       let text = 'Gespeichert. Die Änderung gilt sofort.';
       if (r.info && r.info.restart_required) text = 'Gespeichert. Das Cache-Verzeichnis gilt erst nach einem Neustart (Einstellungen → System).';
       if (patch.admin_https !== undefined || patch.admin_listen !== undefined) text += ' Hinweis: Wenn sich Adresse oder Verschlüsselung des Web-Interfaces geändert haben, die Seite bitte unter der neuen Adresse öffnen.';
@@ -1357,18 +1358,36 @@ function certCard(c) {
 
 function sectionHttps(d, body) {
   const t = state.tls || {};
+  const st = t.status || {};
+  const src = d.settings.tls_source || 'dashboard';
   const disabled = !isAdmin();
   const msg = h('div', {});
   const reload = async (r) => { state.tls = r; state.settings = await api('GET', '/settings'); renderSettingsBody(); };
-  const del = t.certificate ? h('button', { class: 'btn danger', type: 'button', disabled, onclick: async () => {
+  const del = t.dashboard_certificate ? h('button', { class: 'btn danger', type: 'button', disabled, onclick: async () => {
     if (!await dialogConfirm('Zertifikat löschen?', 'Das Zertifikat und der private Schlüssel werden aus der Datenbank entfernt.', 'Löschen', true)) return;
     try { await reload(await api('DELETE', '/tls', { body: {} })); } catch (e) { setMsg(msg, 'err', e.message); }
-  } }, 'Zertifikat löschen') : null;
+  } }, 'Gespeichertes Zertifikat löschen') : null;
+  const srcName = { dashboard: 'Web-Interface (hochgeladen oder erzeugt)', files: 'PEM-Dateien auf dem Server', store: 'Windows-Zertifikatsspeicher des Computers' }[st.source || src] || src;
   body.append(h('section', { class: 'card' },
     h('header', {}, h('h2', {}, 'Aktuelles Zertifikat'), h('span', { class: 'sub grow' }, 'Wird für das Web-Interface und den HTTPS-Port des Cache-Servers verwendet')),
     certCard(t.certificate),
+    h('p', { class: 'muted' }, `Quelle: ${srcName}`),
+    st.error ? message('err', `Das Zertifikat der Quelle konnte nicht geladen werden${t.certificate ? ' (das bisherige bleibt in Betrieb)' : ''}: ${st.error}`) : null,
+    ...(st.warnings || []).map((w) => message('info', w)),
     t.no_https_flag ? message('info', 'WinCache wurde mit --no-https gestartet: HTTPS ist derzeit abgeschaltet.') : null,
-    del ? h('div', { class: 'actions' }, del) : null, msg));
+    (del && src === 'dashboard') ? h('div', { class: 'actions' }, del) : null, msg));
+
+  const srcFields = [
+    { key: 'tls_source', label: 'Zertifikatsquelle', type: 'select', options: [['dashboard', 'Hochladen oder erzeugen im Web-Interface (Standard)'], ['files', 'PEM-Dateien auf dem Server'], ...(t.store_available ? [['store', 'Windows-Zertifikatsspeicher des Computers']] : [])], help: 'Woher WinCache das Zertifikat nimmt. Erneuerte Dateien bzw. Zertifikate werden etwa alle 30 Sekunden erkannt und ohne Neustart übernommen.' },
+    { key: 'tls_cert_file', label: 'PEM-Datei: Zertifikat', placeholder: '/etc/ssl/wincache/fullchain.pem  bzw.  C:\\Zertifikate\\cache.pem', help: 'Nur bei Quelle „PEM-Dateien“. Vollständiger Pfad; Zertifikat gefolgt von den Zwischenzertifikaten.' },
+    { key: 'tls_key_file', label: 'PEM-Datei: privater Schlüssel', placeholder: 'leer = Schlüssel steht in der Zertifikatsdatei', help: 'Unverschlüsselt. Unter Linux darf die Datei für „Andere“ nicht lesbar sein (chmod 640, Gruppe des Kontos wincache). Das WinCache-Konto muss sie lesen können.' },
+    ...(t.store_available ? [{ key: 'tls_store_match', label: 'Zertifikatsspeicher: Fingerabdruck oder Name', placeholder: 'Fingerabdruck (SHA-1/SHA-256) oder z. B. cache.firma.example', help: 'Nur bei Quelle „Zertifikatsspeicher“: Zertifikate mit privatem Schlüssel aus „Eigene Zertifikate“ des Computers. Bei einem Namen wird das gültige Zertifikat mit dem spätesten Ablaufdatum gewählt (Erneuerung). Das Konto „Lokaler Dienst“ braucht Leserecht auf dem Schlüssel: grant-cert-key.ps1 im Installationsordner.' }] : []),
+  ];
+  body.append(settingsSection('Zertifikatsquelle', 'Standard ist das Web-Interface (Hochladen oder selbstsigniert)', srcFields, d));
+  if (src !== 'dashboard') {
+    body.append(message('info', 'Hochladen und Erzeugen im Web-Interface sind nur bei der Quelle „Hochladen oder erzeugen im Web-Interface“ möglich.'));
+    return;
+  }
 
   // PEM hochladen
   const certTa = h('textarea', { rows: '6', spellcheck: 'false', placeholder: '-----BEGIN CERTIFICATE-----  (Zertifikat, bei Bedarf mit Zwischenzertifikaten)', disabled, 'aria-label': 'Zertifikat (PEM)' });

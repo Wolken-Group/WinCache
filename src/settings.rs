@@ -69,6 +69,16 @@ pub struct Settings {
     // --- Web-Interface ------------------------------------------------------------
     pub admin_listen: String,
     pub admin_https: bool,
+    // --- HTTPS-Zertifikat ---------------------------------------------------------
+    /// Woher das Zertifikat kommt: "dashboard" (Web-Interface, Standard), "files" (PEM-Dateien) oder "store"
+    /// (Windows-Zertifikatsspeicher des Computers)
+    pub tls_source: String,
+    /// PEM-Datei mit Zertifikat (und Kette); bei Quelle "files"
+    pub tls_cert_file: String,
+    /// PEM-Datei mit dem privaten Schlüssel ("" = Schlüssel steht in der Zertifikatsdatei)
+    pub tls_key_file: String,
+    /// Fingerabdruck (SHA-1/SHA-256) oder Name des Zertifikats im Speicher "Eigene Zertifikate" des Computers
+    pub tls_store_match: String,
     // --- Anmeldung (Active Directory) ---------------------------------------------
     pub login_domain: String,
     pub login_server: String,
@@ -110,6 +120,10 @@ impl Default for Settings {
             update_ca_pem: String::new(),
             admin_listen: "0.0.0.0:8080".into(),
             admin_https: false,
+            tls_source: "dashboard".into(),
+            tls_cert_file: String::new(),
+            tls_key_file: String::new(),
+            tls_store_match: String::new(),
             login_domain: String::new(),
             login_server: String::new(),
             login_connection: "signiert".into(),
@@ -306,6 +320,44 @@ impl Settings {
             if count_pem_certs(&self.update_ca_pem)? == 0 {
                 bail!("Zusätzliche Zertifizierungsstellen: kein Zertifikat gefunden");
             }
+        }
+        // HTTPS-Zertifikat
+        self.tls_source = self.tls_source.trim().to_ascii_lowercase();
+        self.tls_cert_file = self.tls_cert_file.trim().to_string();
+        self.tls_key_file = self.tls_key_file.trim().to_string();
+        self.tls_store_match = self.tls_store_match.trim().to_string();
+        match self.tls_source.as_str() {
+            "dashboard" => {}
+            "files" => {
+                for (v, what) in [
+                    (&self.tls_cert_file, "Zertifikatsdatei"),
+                    (&self.tls_key_file, "Schlüsseldatei"),
+                ] {
+                    if v.len() > 500 || v.chars().any(char::is_control) {
+                        bail!("{what}: ungültiger Pfad");
+                    }
+                    if !v.is_empty() && !std::path::Path::new(v).is_absolute() {
+                        bail!("{what}: bitte den vollständigen Pfad angeben (z. B. /etc/ssl/wincache/cert.pem)");
+                    }
+                }
+                if self.tls_cert_file.is_empty() {
+                    bail!("Zertifikatsdatei: bitte den Pfad der PEM-Datei angeben");
+                }
+            }
+            "store" => {
+                if !cfg!(windows) {
+                    bail!("Der Zertifikatsspeicher steht nur unter Windows zur Verfügung");
+                }
+                if self.tls_store_match.is_empty() {
+                    bail!("Zertifikatsspeicher: bitte Fingerabdruck oder Namen des Zertifikats angeben");
+                }
+                if self.tls_store_match.len() > 200
+                    || self.tls_store_match.chars().any(char::is_control)
+                {
+                    bail!("Zertifikatsspeicher: ungültige Angabe");
+                }
+            }
+            _ => bail!("Zertifikatsquelle: dashboard, files oder store"),
         }
         // Anmeldung
         self.login_domain = self.login_domain.trim().to_ascii_lowercase();

@@ -762,6 +762,7 @@ async fn route(
         }
         ("POST", "/api/tls/upload") => {
             need_admin(who)?;
+            need_dashboard_source(snap)?;
             let body = obj(read_json(req, MAX_UPLOAD).await?)?;
             let loaded = if let Some(b64) = body.get("pfx_b64").and_then(|v| v.as_str()) {
                 use base64::Engine;
@@ -792,6 +793,7 @@ async fn route(
         }
         ("POST", "/api/tls/generate") => {
             need_admin(who)?;
+            need_dashboard_source(snap)?;
             let body = obj(read_json(req, MAX_JSON).await?)?;
             let names: Vec<String> = body
                 .get("names")
@@ -821,7 +823,9 @@ async fn route(
         }
         ("DELETE", "/api/tls") => {
             need_admin(who)?;
-            if snap.s.admin_https || !snap.s.cache_tls_listen.is_empty() {
+            if snap.s.tls_source == "dashboard"
+                && (snap.s.admin_https || !snap.s.cache_tls_listen.is_empty())
+            {
                 return Err(ApiErr::bad(
                     "Das Zertifikat wird noch verwendet. Bitte zuerst „HTTPS für das Web-Interface“ und den HTTPS-Port des Cache-Servers ausschalten.",
                 ));
@@ -965,9 +969,22 @@ fn settings_view(app: &App, snap: &Snapshot) -> Value {
     })
 }
 
+fn need_dashboard_source(snap: &Snapshot) -> Result<(), ApiErr> {
+    if snap.s.tls_source == "dashboard" {
+        Ok(())
+    } else {
+        Err(ApiErr::bad(
+            "Die Zertifikatsquelle ist nicht „Web-Interface“. Bitte unter „Zertifikatsquelle“ zuerst „Hochladen oder erzeugen im Web-Interface“ wählen.",
+        ))
+    }
+}
+
 fn tls_view(app: &App, snap: &Snapshot) -> Value {
     json!({
         "certificate": app.tls.info(),
+        "dashboard_certificate": app.tls.dashboard_info(),
+        "status": app.tls.status(),
+        "store_available": cfg!(windows),
         "admin_https": snap.s.admin_https,
         "cache_tls_listen": snap.s.cache_tls_listen,
         "no_https_flag": app.boot.no_https,
@@ -995,14 +1012,43 @@ async fn save_settings(
         .preview(&patch)
         .map_err(|e| ApiErr::bad(format!("{e:#}")))?;
 
-    if preview.admin_https && !app.tls.has_cert() {
+    // Zertifikatsquelle: neue Quelle vor dem Speichern laden und prüfen, damit man sich nicht aussperrt.
+    let tls_keys = [
+        "tls_source",
+        "tls_cert_file",
+        "tls_key_file",
+        "tls_store_match",
+    ];
+    let tls_changed = tls_keys.iter().any(|k| {
+        patch.contains_key(*k)
+            && serde_json::to_value(&preview)
+                .ok()
+                .and_then(|v| v.get(*k).cloned())
+                != serde_json::to_value(&snap.s)
+                    .ok()
+                    .and_then(|v| v.get(*k).cloned())
+    });
+    let mut prepared = None;
+    let has_cert = if tls_changed {
+        let p = app
+            .tls
+            .prepare(&preview)
+            .await
+            .map_err(|e| ApiErr::bad(format!("Zertifikat: {e:#}")))?;
+        let ok = p.is_some();
+        prepared = Some(p);
+        ok
+    } else {
+        app.tls.has_cert()
+    };
+    if preview.admin_https && !has_cert {
         return Err(ApiErr::bad(
-            "HTTPS für das Web-Interface braucht ein Zertifikat. Bitte zuerst unter „HTTPS“ eines hochladen oder erzeugen.",
+            "HTTPS für das Web-Interface braucht ein Zertifikat. Bitte zuerst unter „HTTPS“ eines hochladen oder erzeugen bzw. die Quelle einrichten.",
         ));
     }
-    if !preview.cache_tls_listen.is_empty() && !app.tls.has_cert() {
+    if !preview.cache_tls_listen.is_empty() && !has_cert {
         return Err(ApiErr::bad(
-            "Ein HTTPS-Port für den Cache-Server braucht ein Zertifikat. Bitte zuerst unter „HTTPS“ eines hochladen oder erzeugen.",
+            "Ein HTTPS-Port für den Cache-Server braucht ein Zertifikat. Bitte zuerst unter „HTTPS“ eines hochladen oder erzeugen bzw. die Quelle einrichten.",
         ));
     }
 
@@ -1041,6 +1087,10 @@ async fn save_settings(
         .patch(patch.clone(), &who.account)
         .await
         .map_err(|e| ApiErr::bad(format!("{e:#}")))?;
+    if let Some(p) = prepared {
+        app.tls.use_prepared(&app.hub.get().s, p);
+        app.hub.poke();
+    }
     if !changed.is_empty() {
         let list: Vec<String> = changed
             .iter()

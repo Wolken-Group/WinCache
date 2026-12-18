@@ -16,6 +16,7 @@ mod store;
 mod tls;
 mod update;
 mod util;
+mod winstore;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -286,6 +287,28 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     }
     if let Err(e) = app.tls.load(&hub, &pool).await {
         tracing::warn!("Gespeichertes Zertifikat nicht verwendbar: {e:#}");
+    }
+    // Zertifikat aus Datei oder Zertifikatsspeicher: Erneuerungen ohne Neustart übernehmen
+    {
+        let (app, hub, stop) = (app.clone(), hub.clone(), shutdown.clone());
+        // Prüfabstand: 30 Sekunden (nur für Tests über die Umgebung änderbar)
+        let every = std::env::var("WINCACHE_TLS_REFRESH_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| (1..=3600).contains(v))
+            .unwrap_or(30);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(every)) => {}
+                }
+                let s = hub.get().s.clone();
+                if app.tls.refresh(&s).await {
+                    hub.poke();
+                }
+            }
+        });
     }
     {
         let snap = hub.get();

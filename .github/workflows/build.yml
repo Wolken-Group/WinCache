@@ -125,6 +125,66 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Unit-Tests
         run: cargo test --locked
+      - name: Clippy (Windows-Code)
+        run: |
+          rustup component add clippy
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Zertifikatsspeicher (CNG und klassischer CSP, RSA und ECDSA, als Konto LOKALER DIENST)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $common = @{ CertStoreLocation = 'Cert:\LocalMachine\My'; KeyExportPolicy = 'NonExportable'; NotAfter = (Get-Date).AddDays(30) }
+          $rsa   = New-SelfSignedCertificate -Subject 'CN=wc-cng-rsa.test'   -DnsName 'wc-cng-rsa.test'   -KeyAlgorithm RSA -KeyLength 2048 @common
+          $ecdsa = New-SelfSignedCertificate -Subject 'CN=wc-cng-ecdsa.test' -DnsName 'wc-cng-ecdsa.test' -KeyAlgorithm ECDSA_nistP256 @common
+          $capi  = New-SelfSignedCertificate -Subject 'CN=wc-capi-rsa.test'  -DnsName 'wc-capi-rsa.test'  -KeyAlgorithm RSA -KeyLength 2048 `
+                     -Provider 'Microsoft Enhanced RSA and AES Cryptographic Provider' @common
+          # Der Zugriff über Fingerabdruck (SHA-1) und über den Namen wird mit echtem TLS-Handshake geprüft.
+          $match = "$($rsa.Thumbprint);wc-cng-ecdsa.test;$($capi.Thumbprint)"
+
+          # Test-Programm bauen und für das Konto LOKALER DIENST in ein eigenes Verzeichnis kopieren
+          $out = cmd /c 'cargo test --locked --no-run 2>&1' | Out-String
+          Write-Host $out
+          $m = [regex]::Match($out, 'Executable unittests src\\main\.rs \((?<p>[^)]+)\)')
+          if (-not $m.Success) { throw 'Test-Programm nicht gefunden' }
+          $work = 'C:\wc-ci'
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          Copy-Item (Join-Path $PWD $m.Groups['p'].Value) (Join-Path $work 'wctest.exe')
+          icacls $work /grant '*S-1-5-19:(OI)(CI)M' | Out-Null
+          Set-Content -Path (Join-Path $work 'run.cmd') -Encoding ascii -Value @(
+            '@echo off',
+            "set WINCACHE_TEST_STORE_MATCH=$match",
+            'C:\wc-ci\wctest.exe handshake_with_windows_store_certificate --nocapture > C:\wc-ci\out.txt 2>&1',
+            'echo EXIT=%errorlevel% >> C:\wc-ci\out.txt')
+
+          function Invoke-AsLocalService {
+            $a = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument '/c C:\wc-ci\run.cmd'
+            $p = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\LOCAL SERVICE' -LogonType ServiceAccount
+            Register-ScheduledTask -TaskName 'wc-ci-ls' -Action $a -Principal $p -Force | Out-Null
+            Remove-Item (Join-Path $work 'out.txt') -ErrorAction SilentlyContinue
+            Start-ScheduledTask -TaskName 'wc-ci-ls'
+            for ($i = 0; $i -lt 120; $i++) {
+              Start-Sleep -Seconds 2
+              if ((Get-ScheduledTask -TaskName 'wc-ci-ls').State -ne 'Running' -and (Test-Path (Join-Path $work 'out.txt')) -and ((Get-Content (Join-Path $work 'out.txt') -Raw) -match 'EXIT=')) { break }
+            }
+            Unregister-ScheduledTask -TaskName 'wc-ci-ls' -Confirm:$false
+            $t = if (Test-Path (Join-Path $work 'out.txt')) { Get-Content (Join-Path $work 'out.txt') -Raw } else { '' }
+            Write-Host $t
+            return ($t -match 'EXIT=0' -and $t -match 'test result: ok\. 1 passed')
+          }
+
+          # Ohne Leserecht auf den Schlüsseln darf LOKALER DIENST nicht an die Schlüssel kommen (Kontrolle: der Test ist aussagekräftig).
+          $before = Invoke-AsLocalService
+          if ($before) { Write-Host '::warning::LOKALER DIENST hatte ohne Freigabe bereits Zugriff auf die Schluessel (Standard-Berechtigungen des Runners)' }
+
+          foreach ($c in @($rsa, $ecdsa, $capi)) { & packaging\windows\grant-cert-key.ps1 -Thumbprint $c.Thumbprint }
+          if (-not (Invoke-AsLocalService)) { throw 'Zertifikatsspeicher-Test als LOKALER DIENST fehlgeschlagen' }
+
+          # Zusätzlich als Administrator (Runner-Konto)
+          $env:WINCACHE_TEST_STORE_MATCH = $match
+          cargo test --locked handshake_with_windows_store_certificate -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Zertifikatsspeicher-Test fehlgeschlagen' }
+          # Aufräumen
+          Remove-Item "Cert:\LocalMachine\My\$($rsa.Thumbprint)", "Cert:\LocalMachine\My\$($ecdsa.Thumbprint)", "Cert:\LocalMachine\My\$($capi.Thumbprint)" -DeleteKey -ErrorAction SilentlyContinue
       - name: Release-Build
         run: cargo build --release --locked
       - name: Programm prüfen

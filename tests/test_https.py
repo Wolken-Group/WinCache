@@ -3,7 +3,7 @@
 
 Aufruf: python3 -I tests/test_https.py   (Programm: WINCACHE_BIN, Datenbank: WINCACHE_TEST_PG)
 """
-import hashlib, http.client, json, pathlib, socket, ssl, sys, time
+import hashlib, http.client, json, os, pathlib, socket, ssl, subprocess, sys, time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import harness as H
@@ -41,7 +41,7 @@ def main():
 
 
 def run(tmp):
-    inst = H.Instance(tmp, port=18380, env={"WINCACHE_LDAPS_PORT": str(LDAP_PORT)},
+    inst = H.Instance(tmp, port=18380, env={"WINCACHE_LDAPS_PORT": str(LDAP_PORT), "WINCACHE_TLS_REFRESH_SECS": "1"},
                       settings={"allow_hosts": ["dl.delivery.mp.microsoft.com"]})
     api, admin = inst.session, inst.admin_port
 
@@ -126,6 +126,72 @@ def run(tmp):
     check("HTTPS-Port des Caches ist wieder geschlossen", closed)
     s, j = adm.call("DELETE", "/tls", {})
     check("danach lässt sich das Zertifikat löschen", s == 200 and not j["certificate"], f"{s} {j}")
+
+    # --- Zertifikat aus PEM-Dateien (statt Web-Interface) ---------------------------------------------------------------------
+    pem = tmp / "pem"
+    pem.mkdir()
+    cert_f, key_f = pem / "cert.pem", pem / "key.pem"
+
+    def mkcert(cn, mode=0o600):
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                        "-keyout", str(key_f), "-out", str(cert_f), "-subj", f"/CN={cn}", "-days", "30",
+                        "-addext", f"subjectAltName=DNS:{cn},IP:127.0.0.1"], check=True, capture_output=True)
+        os.chmod(key_f, mode)
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert_f.read_text())).hexdigest()
+
+    def served_fp():
+        try:
+            return hashlib.sha256(https(18443, "GET", "/healthz")[3]).hexdigest()
+        except (OSError, ssl.SSLError, http.client.HTTPException):
+            return None
+
+    def wait_fp(want, secs=15):
+        end = time.time() + secs
+        while time.time() < end:
+            if served_fp() == want:
+                return True
+            time.sleep(0.3)
+        return False
+
+    s, j = adm.post("/settings", {"settings": {"tls_source": "files", "tls_cert_file": str(cert_f), "tls_key_file": str(key_f)}})
+    check("PEM-Dateien: fehlende Datei wird abgelehnt", s == 400 and "nicht gefunden" in json.dumps(j, ensure_ascii=False), f"{s} {j}")
+    s, j = adm.post("/settings", {"settings": {"tls_source": "files", "tls_cert_file": "relativ/cert.pem"}})
+    check("PEM-Dateien: relativer Pfad wird abgelehnt", s == 400, f"{s} {j}")
+    s, j = adm.post("/settings", {"settings": {"tls_source": "gibtsnicht"}})
+    check("unbekannte Zertifikatsquelle wird abgelehnt", s == 400, f"{s} {j}")
+    s, j = adm.post("/settings", {"settings": {"tls_source": "store", "tls_store_match": "x"}})
+    check("Zertifikatsspeicher ist unter Linux nicht wählbar", s == 400, f"{s} {j}")
+    fp1 = mkcert("pem1.example", mode=0o644)
+    s, j = adm.post("/settings", {"settings": {"tls_source": "files", "tls_cert_file": str(cert_f), "tls_key_file": str(key_f)}})
+    check("PEM-Dateien: für alle lesbarer Schlüssel wird abgelehnt", s == 400 and "alle Benutzer" in json.dumps(j, ensure_ascii=False), f"{s} {j}")
+    os.chmod(key_f, 0o600)
+    s, j = adm.post("/settings", {"settings": {"tls_source": "files", "tls_cert_file": str(cert_f), "tls_key_file": str(key_f),
+                                               "cache_tls_listen": "127.0.0.1:18443"}})
+    check("PEM-Dateien: Quelle und HTTPS-Port in einem Schritt", s == 200, f"{s} {j}")
+    check("PEM-Dateien: der Cache liefert das Zertifikat aus der Datei", wait_fp(fp1), f"{served_fp()} / {fp1}")
+    s, j = adm.get("/tls")
+    check("PEM-Dateien: Anzeige nennt Quelle und Namen", s == 200 and j["certificate"]["source"] == "PEM-Datei"
+          and j["status"]["source"] == "files" and "pem1.example" in j["certificate"]["names"], str(j)[:300])
+    s, j = adm.post("/tls/generate", {"names": ["x.example"]})
+    check("Erzeugen im Web-Interface ist bei Quelle „PEM-Dateien“ gesperrt", s == 400, f"{s} {j}")
+    fp2 = mkcert("pem2.example")
+    check("PEM-Dateien: erneuertes Zertifikat wird ohne Neustart übernommen", wait_fp(fp2), f"{served_fp()} / {fp2}")
+    cert_f.write_text("kaputt")
+    time.sleep(2.5)
+    s, j = adm.get("/tls")
+    check("PEM-Dateien: defekte Datei -> Fehler sichtbar, bisheriges Zertifikat bleibt", served_fp() == fp2 and j["status"]["error"], f"{served_fp()} {j.get('status')}")
+    fp3 = mkcert("pem3.example")
+    check("PEM-Dateien: repariert -> wieder übernommen, Fehler weg", wait_fp(fp3), f"{served_fp()} / {fp3}")
+    s, j = adm.get("/tls")
+    check("PEM-Dateien: Fehleranzeige ist verschwunden", not j["status"]["error"], str(j.get("status")))
+    s, j = adm.post("/settings", {"settings": {"tls_source": "dashboard"}})
+    check("Zurück auf das Web-Interface ohne dort hinterlegtes Zertifikat wird abgelehnt (HTTPS-Port in Benutzung)", s == 400, f"{s} {j}")
+    s, j = adm.post("/settings", {"settings": {"tls_source": "dashboard", "cache_tls_listen": ""}})
+    check("Zurück auf das Web-Interface (Standard)", s == 200, f"{s} {j}")
+    time.sleep(0.8)
+    check("danach ist der HTTPS-Port zu", served_fp() is None)
+    s, j = adm.get("/tls")
+    check("danach kein aktives Zertifikat", s == 200 and not j["certificate"] and j["status"]["source"] == "dashboard", str(j)[:200])
 
     # --- Neustart: Einstellungen und Zertifikat aus der Datenbank -------------------------------------------------------------
     s, j = adm.post("/tls/generate", {"names": ["127.0.0.1"], "days": 10})
