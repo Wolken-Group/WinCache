@@ -1,0 +1,28 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+configure)
+    if ! getent passwd wincache >/dev/null 2>&1; then
+        adduser --system --group --home /var/lib/wincache --no-create-home \
+            --shell /usr/sbin/nologin --gecos "WinCache" wincache >/dev/null
+    fi
+    install -d -o wincache -g wincache -m 0750 /var/lib/wincache
+    install -d -o wincache -g wincache -m 0750 /var/lib/wincache/updates
+    install -d -o root -g root -m 0755 /var/lib/wincache-update
+    if [ -f /etc/wincache/wincache.toml ]; then
+        chown root:wincache /etc/wincache/wincache.toml
+        chmod 0640 /etc/wincache/wincache.toml
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        systemctl enable wincache.service wincache-update.path >/dev/null 2>&1 || true
+        # Den Pfad-Dienst nur starten (nicht neu starten): er kann dieses Skript gerade selbst ausgelöst haben.
+        systemctl start wincache-update.path || true
+        systemctl restart wincache.service || true
+    fi
+    ;;
+esac
+
+exit 0

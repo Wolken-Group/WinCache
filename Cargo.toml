@@ -1,0 +1,59 @@
+[package]
+name = "wincache"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "WinCache - Caching-Server für Microsoft-Inhalte ohne Azure"
+authors = ["Wolken-Group"]
+repository = "https://github.com/Wolken-Group/WinCache"
+build = "build.rs"
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+getrandom = "0.2"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "process", "sync", "time", "signal"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[package.metadata.deb]
+name = "wincache"
+maintainer = "Wortburrito <Wortburrito@users.noreply.github.com>"
+copyright = "Wolken-Group - Entwickelt mit Claude"
+section = "net"
+priority = "optional"
+depends = "$auto, ca-certificates, adduser"
+recommends = "systemd"
+extended-description = """\
+WinCache ist ein Caching-Server für Microsoft-Inhalte (Windows Update, Microsoft Store, Office, Intune-Apps). Er arbeitet wie ein Microsoft Connected Cache, braucht aber kein Azure: Windows-Clients mit gesetzter Delivery-Optimization-Richtlinie "Cache Server Hostname" laden über ihn, der Server speichert die Inhalte lokal und liefert sie weiteren Clients aus.
+
+Enthalten sind ein Web-Interface (Port 8080) und eine Update-Funktion über GitHub-Releases."""
+maintainer-scripts = "packaging/debian/scripts"
+conf-files = ["/etc/wincache/wincache.toml"]
+assets = [
+    ["target/release/wincache", "usr/bin/wincache", "755"],
+    ["packaging/debian/wincache.toml", "etc/wincache/wincache.toml", "640"],
+    ["packaging/debian/wincache.service", "usr/lib/systemd/system/wincache.service", "644"],
+    ["packaging/debian/wincache-update.path", "usr/lib/systemd/system/wincache-update.path", "644"],
+    ["packaging/debian/wincache-update.service", "usr/lib/systemd/system/wincache-update.service", "644"],
+    ["packaging/debian/apply-update", "usr/lib/wincache/apply-update", "755"],
+    ["packaging/debian/copyright", "usr/share/doc/wincache/copyright", "644"],
+    ["README.md", "usr/share/doc/wincache/README.md", "644"],
+]

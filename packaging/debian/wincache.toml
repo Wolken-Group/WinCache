@@ -1,0 +1,38 @@
+# WinCache – Konfiguration (Linux, Paket wincache)
+#
+# Rangfolge: Kommandozeile > diese Datei > Umgebungsvariablen > Standardwerte.
+# Nach Änderungen:  sudo systemctl restart wincache
+# Alle Schlüssel entsprechen den Optionen von `wincache --help` (ohne "--").
+
+# Datenverzeichnis: Einstellungen, Admin-Token (Datei admin-token), Updates, Standard-Cache
+data-dir = "/var/lib/wincache"
+# Cache an anderer Stelle (der Dienst braucht dort Schreibrechte, siehe README):
+# cache-dir = "/srv/wincache"
+
+# Clients verbinden sich auf diesen Port (Microsoft-Clients erwarten Port 80)
+listen = "0.0.0.0:80"
+# Web-Interface (Token für Änderungen: sudo cat /var/lib/wincache/admin-token)
+admin-listen = "0.0.0.0:8080"
+
+# Maximale Cachegröße in MiB (Standard: 100 GiB)
+max-size-mb = 102400
+
+# Zusätzlich erlaubte Hosts (Suffix-Match):
+# allow-host = ["example.com"]
+
+# --- Updates über GitHub-Releases ---------------------------------------------------
+# Die Werte lassen sich auch im Web-Interface ändern (Einstellungen); dort gespeicherte
+# Werte haben Vorrang vor dieser Datei.
+update-repo = "Wolken-Group/WinCache"
+# Token nur für private Repositories oder ein höheres API-Limit nötig:
+# update-token = "ghp_..."
+# Vorabversionen (Branch-Builds) anbieten:
+# update-prereleases = true
+# Neue Versionen automatisch installieren:
+# update-auto = true
+# Alle N Stunden prüfen (0 = nie):
+update-check-hours = 6
+# Nur anzeigen, nie installieren:
+# update-notify-only = true
+# Repository/Token im Web-Interface sperren:
+# update-lock = true

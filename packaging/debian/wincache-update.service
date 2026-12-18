@@ -1,0 +1,11 @@
+[Unit]
+Description=WinCache – Update installieren
+Documentation=https://github.com/Wolken-Group/WinCache
+# Mehrfache Fehlschläge nicht endlos wiederholen
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/wincache/apply-update
+TimeoutStartSec=600

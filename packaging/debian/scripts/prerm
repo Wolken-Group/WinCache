@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+remove | deconfigure | upgrade)
+    if [ -d /run/systemd/system ]; then
+        systemctl stop wincache.service || true
+    fi
+    ;;
+esac
+case "$1" in
+remove | deconfigure)
+    if [ -d /run/systemd/system ]; then
+        systemctl disable wincache.service wincache-update.path >/dev/null 2>&1 || true
+        systemctl stop wincache-update.path || true
+    fi
+    ;;
+esac
+
+exit 0

@@ -1,0 +1,60 @@
+#!/bin/sh
+# WinCache – Update-Helfer (läuft als root, gestartet von wincache-update.service).
+#
+# Der Dienst wincache lädt ein neues Release herunter, prüft die SHA-256-Summe und legt das Paket
+# als /var/lib/wincache/updates/pending.deb ab. Dieses Skript installiert es und meldet das
+# Ergebnis in /var/lib/wincache-update/result.txt (Format: <ok|fail> TAB <Version> TAB <Text>).
+#
+# Vertrauensmodell: Wer den Dienst steuern kann (Admin-Token des Web-Interfaces), kann damit ein
+# Paket als root installieren lassen. Siehe README, Abschnitt "Sicherheit".
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+UPD="${WINCACHE_UPDATE_DIR:-/var/lib/wincache/updates}"
+OUT="${WINCACHE_RESULT_DIR:-/var/lib/wincache-update}"
+DPKG="${WINCACHE_DPKG:-dpkg}"
+PENDING="$UPD/pending.deb"
+
+mkdir -p "$OUT" && chmod 0755 "$OUT"
+WORK="$(mktemp -d /run/wincache-apply.XXXXXX)" || exit 1
+trap 'rm -rf "$WORK"' EXIT
+
+result() { # $1 = ok|fail, $2 = Version, $3 = Text
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3" >"$OUT/result.txt.new" &&
+        chmod 0644 "$OUT/result.txt.new" &&
+        mv -f "$OUT/result.txt.new" "$OUT/result.txt"
+}
+
+[ -e "$PENDING" ] || [ -L "$PENDING" ] || exit 0
+
+# Nur normale Dateien; Kopie in ein root-eigenes Verzeichnis, danach Original entfernen.
+if [ -L "$PENDING" ] || [ ! -f "$PENDING" ]; then
+    rm -f -- "$PENDING"
+    result fail "?" "pending.deb ist keine normale Datei"
+    exit 1
+fi
+timeout 120 cp -- "$PENDING" "$WORK/pkg.deb"
+rm -f -- "$PENDING"
+if [ ! -s "$WORK/pkg.deb" ]; then
+    result fail "?" "pending.deb war leer oder nicht lesbar"
+    exit 1
+fi
+
+name="$(dpkg-deb --field "$WORK/pkg.deb" Package 2>/dev/null)"
+ver="$(dpkg-deb --field "$WORK/pkg.deb" Version 2>/dev/null)"
+if [ "$name" != "wincache" ] || [ -z "$ver" ]; then
+    result fail "${ver:-?}" "kein gültiges wincache-Paket (Package: '${name:-?}')"
+    exit 1
+fi
+
+echo "wincache-update: installiere Version $ver"
+export DEBIAN_FRONTEND=noninteractive
+if log="$("$DPKG" --force-confold -i "$WORK/pkg.deb" 2>&1)"; then
+    result ok "$ver" "installiert"
+    echo "wincache-update: Version $ver installiert"
+else
+    msg="$(printf '%s' "$log" | tail -n 3 | tr '\n\t' '  ')"
+    result fail "$ver" "$msg"
+    echo "wincache-update: Installation fehlgeschlagen: $log" >&2
+    exit 1
+fi

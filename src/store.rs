@@ -1,0 +1,264 @@
+use crate::stats::now_secs;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::fs;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Meta {
+    pub host: String,
+    pub path: String,
+    pub total: u64,
+    pub slice: u64,
+    /// Generation: Slices liegen in einem eigenen Unterordner, damit ein neu
+    /// geladenes Objekt nie mit Slices einer älteren Version vermischt wird.
+    pub gen: String,
+    pub fetched_at: u64,
+    pub content_type: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+impl Meta {
+    pub fn slice_range(&self, n: u64) -> (u64, u64) {
+        let s = n * self.slice;
+        (s, (s + self.slice).min(self.total) - 1)
+    }
+
+    pub fn slice_count(&self) -> u64 {
+        self.total.div_ceil(self.slice)
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct ObjInfo {
+    pub key: String,
+    #[serde(skip)]
+    pub dir: PathBuf,
+    #[serde(skip)]
+    pub gen: Option<String>,
+    pub host: String,
+    pub path: String,
+    pub total: u64,
+    pub disk_bytes: u64,
+    pub slices_cached: u64,
+    pub slices_total: u64,
+    pub last_access: u64,
+    pub fetched_at: u64,
+    #[serde(skip)]
+    pub newest: u64,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+fn secs(t: io::Result<SystemTime>) -> u64 {
+    t.ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn walk(dir: &Path, f: &mut dyn FnMut(&Path, &std::fs::Metadata)) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(md) = e.metadata() else { continue };
+        if md.is_dir() {
+            walk(&p, f);
+        } else {
+            f(&p, &md);
+        }
+    }
+}
+
+impl Store {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    pub fn objects_dir(&self) -> PathBuf {
+        self.root.join("objects")
+    }
+
+    pub fn key(host: &str, path: &str) -> String {
+        let mut h = Sha256::new();
+        h.update(host.as_bytes());
+        h.update([0u8]);
+        h.update(path.as_bytes());
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn valid_key(key: &str) -> bool {
+        key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    pub fn obj_dir(&self, key: &str) -> PathBuf {
+        self.objects_dir().join(&key[..2]).join(key)
+    }
+
+    pub fn slice_path(&self, key: &str, gen: &str, n: u64) -> PathBuf {
+        self.obj_dir(key).join(gen).join(format!("s{n}"))
+    }
+
+    pub async fn slice_exists(&self, key: &str, gen: &str, n: u64) -> bool {
+        fs::try_exists(self.slice_path(key, gen, n))
+            .await
+            .unwrap_or(false)
+    }
+
+    pub async fn load_meta(&self, key: &str) -> Option<Meta> {
+        let bytes = fs::read(self.obj_dir(key).join("meta.json")).await.ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub async fn save_meta(&self, key: &str, meta: &Meta) -> io::Result<()> {
+        let dir = self.obj_dir(key);
+        fs::create_dir_all(&dir).await?;
+        let tmp = dir.join("meta.json.tmp");
+        fs::write(&tmp, serde_json::to_vec(meta).map_err(io::Error::other)?).await?;
+        fs::rename(&tmp, dir.join("meta.json")).await
+    }
+
+    /// Entfernt nur die Metadaten; die Slices räumt der Sweeper später weg.
+    pub async fn invalidate(&self, key: &str) {
+        let _ = fs::remove_file(self.obj_dir(key).join("meta.json")).await;
+    }
+
+    /// Aktualisiert den Zugriffszeitpunkt (mtime von meta.json), höchstens alle 5 Minuten.
+    pub async fn touch(&self, key: &str) {
+        let p = self.obj_dir(key).join("meta.json");
+        let _ = tokio::task::spawn_blocking(move || {
+            let md = std::fs::metadata(&p).ok()?;
+            if md.modified().ok()?.elapsed().unwrap_or_default() > Duration::from_secs(300) {
+                let f = std::fs::OpenOptions::new().write(true).open(&p).ok()?;
+                f.set_modified(SystemTime::now()).ok()?;
+            }
+            Some(())
+        })
+        .await;
+    }
+
+    // ---- blockierende Verwaltungsfunktionen (in spawn_blocking aufrufen) ----
+
+    pub fn scan(&self) -> Vec<ObjInfo> {
+        let mut out = Vec::new();
+        let Ok(shards) = std::fs::read_dir(self.objects_dir()) else {
+            return out;
+        };
+        for shard in shards.flatten() {
+            let Ok(objs) = std::fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for o in objs.flatten() {
+                let dir = o.path();
+                let key = o.file_name().to_string_lossy().into_owned();
+                let meta_path = dir.join("meta.json");
+                let meta: Option<Meta> = std::fs::read(&meta_path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok());
+                let last_access = secs(std::fs::metadata(&meta_path).and_then(|m| m.modified()));
+
+                let (mut disk, mut newest) = (0u64, 0u64);
+                walk(&dir, &mut |_, md| {
+                    disk += md.len();
+                    newest = newest.max(secs(md.modified()));
+                });
+
+                let mut slices_cached = 0;
+                if let Some(m) = &meta {
+                    if let Ok(rd) = std::fs::read_dir(dir.join(&m.gen)) {
+                        slices_cached = rd
+                            .flatten()
+                            .filter(|e| {
+                                let n = e.file_name();
+                                let n = n.to_string_lossy();
+                                n.starts_with('s') && !n.ends_with(".part")
+                            })
+                            .count() as u64;
+                    }
+                }
+
+                out.push(ObjInfo {
+                    key,
+                    dir,
+                    gen: meta.as_ref().map(|m| m.gen.clone()),
+                    host: meta.as_ref().map(|m| m.host.clone()).unwrap_or_default(),
+                    path: meta.as_ref().map(|m| m.path.clone()).unwrap_or_default(),
+                    total: meta.as_ref().map(|m| m.total).unwrap_or(0),
+                    disk_bytes: disk,
+                    slices_cached,
+                    slices_total: meta.as_ref().map(|m| m.slice_count()).unwrap_or(0),
+                    last_access,
+                    fetched_at: meta.as_ref().map(|m| m.fetched_at).unwrap_or(0),
+                    newest,
+                });
+            }
+        }
+        out
+    }
+
+    /// Entfernt veraltete Generationen und liegengebliebene .part-Dateien (älter als 1 h)
+    /// bzw. ganze Verzeichnisse ohne Metadaten.
+    pub fn clean_object(&self, o: &ObjInfo) {
+        let now = now_secs();
+        let old = |t: u64| now.saturating_sub(t) > 3600;
+        let Some(gen) = &o.gen else {
+            if old(o.newest) {
+                let _ = std::fs::remove_dir_all(&o.dir);
+            }
+            return;
+        };
+        let Ok(rd) = std::fs::read_dir(&o.dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let Ok(md) = e.metadata() else { continue };
+            if !md.is_dir() {
+                continue;
+            }
+            if e.file_name().to_string_lossy() != gen.as_str() {
+                let mut newest = secs(md.modified());
+                walk(&e.path(), &mut |_, m| {
+                    newest = newest.max(secs(m.modified()))
+                });
+                if old(newest) {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            } else {
+                walk(&e.path(), &mut |p, m| {
+                    if p.extension().is_some_and(|x| x == "part") && old(secs(m.modified())) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                });
+            }
+        }
+    }
+
+    pub fn remove_object(&self, key: &str) -> io::Result<()> {
+        if !Self::valid_key(key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ungültiger Schlüssel",
+            ));
+        }
+        std::fs::remove_dir_all(self.obj_dir(key))
+    }
+
+    pub fn clear(&self) -> io::Result<()> {
+        match std::fs::remove_dir_all(self.objects_dir()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        std::fs::create_dir_all(self.objects_dir())
+    }
+}

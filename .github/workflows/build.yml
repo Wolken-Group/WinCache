@@ -1,0 +1,339 @@
+name: Build und Release
+
+# Bei jedem Push entstehen ein .deb-Paket und ein Windows-Installer (Inno Setup), die als Release
+# veröffentlicht werden:
+#   main            -> normales Release   (Tag v<Version>, wird von der Update-Funktion angeboten)
+#   andere Branches -> Vorabversion       (Tag v<Version>-<Branch>)
+# Pull Requests werden nur gebaut und getestet.
+#
+# Runner (Repository-Variablen, optional; Standard sind GitHub-gehostete Runner):
+#   RUNS_ON_LINUX    z. B. ["self-hosted","linux"]
+#   RUNS_ON_WINDOWS  z. B. ["self-hosted","windows"]
+#   KEEP_PRERELEASES Anzahl der aufbewahrten Branch-Vorabversionen (Standard 10)
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Version festlegen
+    runs-on: ${{ fromJSON(vars.RUNS_ON_LINUX || '["ubuntu-22.04"]') }}
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      numeric: ${{ steps.v.outputs.numeric }}
+      deb_version: ${{ steps.v.outputs.deb_version }}
+      file_version: ${{ steps.v.outputs.file_version }}
+      tag: ${{ steps.v.outputs.tag }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          # MAJOR.MINOR stehen in Cargo.toml, der Patch-Teil ist die laufende Build-Nummer.
+          base="$(sed -n 's/^version *= *"\([0-9][0-9]*\.[0-9][0-9]*\)\.[0-9][0-9]*".*/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$base" ]; then echo "Version in Cargo.toml nicht lesbar" >&2; exit 1; fi
+          version="$base.$GITHUB_RUN_NUMBER"
+          prerelease=false
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            slug="pr${{ github.event.number }}"
+            prerelease=true
+          elif [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            slug="$(printf '%s' "$GITHUB_REF_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]\{1,\}/-/g; s/^-//; s/-$//' | cut -c1-30 | sed 's/-$//')"
+            [ -n "$slug" ] || slug=branch
+            prerelease=true
+          fi
+          if [ "$prerelease" = true ]; then version="$version-$slug"; fi
+          {
+            echo "version=$version"
+            echo "numeric=$base.$GITHUB_RUN_NUMBER.0"
+            echo "deb_version=$(printf '%s' "$version" | tr '-' '~')"
+            echo "file_version=$(printf '%s' "$version" | tr '-' '.')"
+            echo "tag=v$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Version: $version (Vorabversion: $prerelease)"
+
+  linux:
+    name: Linux (Tests und .deb)
+    needs: version
+    runs-on: ${{ fromJSON(vars.RUNS_ON_LINUX || '["ubuntu-22.04"]') }}
+    env:
+      WINCACHE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format prüfen
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Unit-Tests
+        run: cargo test --locked
+      - name: Integrationstests (Cache und Update gegen Mock-Server)
+        run: bash tests/run.sh
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - name: .deb bauen
+        run: |
+          # Im Dateinamen keine Tilde (GitHub ändert Sonderzeichen in Asset-Namen); die Debian-Version im Paket behält sie.
+          cargo deb --no-build --deb-version "${{ needs.version.outputs.deb_version }}" \
+            -o "target/debian/wincache_${{ needs.version.outputs.file_version }}_amd64.deb"
+          ls -l target/debian
+          dpkg-deb -I target/debian/*.deb
+          dpkg-deb -c target/debian/*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: target/debian/wincache_*.deb
+          if-no-files-found: error
+
+  windows:
+    name: Windows (Tests und Installer)
+    needs: version
+    runs-on: ${{ fromJSON(vars.RUNS_ON_WINDOWS || '["windows-latest"]') }}
+    env:
+      WINCACHE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit-Tests
+        run: cargo test --locked
+      - name: Release-Build
+        run: cargo build --release --locked
+      - name: Start prüfen
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'target\release\wincache.exe'
+          $v = (& $exe --version) -join ' '
+          Write-Host $v
+          if ($v -notmatch [regex]::Escape($env:WINCACHE_VERSION)) { throw "Falsche Version: $v" }
+          $dir = Join-Path $env:RUNNER_TEMP 'wc-smoke'
+          $p = Start-Process -FilePath $exe -PassThru -ArgumentList @(
+            '--listen', '127.0.0.1:18080', '--admin-listen', '127.0.0.1:18081',
+            '--data-dir', $dir, '--update-check-hours', '0', '--log-file', (Join-Path $dir 'wincache.log'))
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
+              try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18081/healthz).StatusCode -eq 200 }
+              catch { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $ok) { throw 'WinCache startet nicht' }
+            if (-not (Test-Path (Join-Path $dir 'admin-token'))) { throw 'admin-token wurde nicht erzeugt' }
+            $u = Invoke-RestMethod http://127.0.0.1:18081/api/update
+            Write-Host ("Update-Status: Version {0}, Installation moeglich: {1}" -f $u.current, $u.can_install)
+          } finally {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          }
+      - name: Inno Setup bereitstellen
+        shell: pwsh
+        run: |
+          $candidates = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe")
+          if (-not ($candidates | Where-Object { Test-Path $_ })) {
+            choco install innosetup -y --no-progress
+          }
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'ISCC.exe nicht gefunden' }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Installer bauen
+        shell: pwsh
+        run: |
+          & $env:ISCC /Qp `
+            "/DAppVersion=${{ needs.version.outputs.version }}" `
+            "/DAppVersionNumeric=${{ needs.version.outputs.numeric }}" `
+            "/DSourceExe=$PWD\target\release\wincache.exe" `
+            packaging\windows\wincache.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC fehlgeschlagen ($LASTEXITCODE)" }
+          Get-ChildItem dist | Format-Table Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: dist/WinCache-Setup-*.exe
+          if-no-files-found: error
+
+  # Installiert die gebauten Pakete auf echten Systemen und prüft Start, Dienst und Update-Weg.
+  # Fehler hier sind sichtbar, verhindern aber kein Release (continue-on-error).
+  linux-install-test:
+    name: Test - .deb installieren und Update-Helfer
+    needs: [version, linux]
+    runs-on: ${{ fromJSON(vars.RUNS_ON_LINUX || '["ubuntu-22.04"]') }}
+    continue-on-error: true
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: pkg
+      - name: Installieren
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ./pkg/wincache_*.deb
+      - name: Dienst läuft
+        run: |
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:8080/healthz && break
+            sleep 1
+          done
+          systemctl is-active wincache
+          systemctl is-enabled wincache wincache-update.path
+          curl -fsS http://127.0.0.1:8080/api/update
+      - name: Update über den Helfer einspielen (gleiche Version erneut)
+        run: |
+          sudo -u wincache cp pkg/wincache_*.deb /var/lib/wincache/updates/pending.deb
+          for i in $(seq 1 60); do
+            if [ -f /var/lib/wincache-update/result.txt ]; then break; fi
+            sleep 1
+          done
+          cat /var/lib/wincache-update/result.txt
+          grep -q '^ok' /var/lib/wincache-update/result.txt
+          sleep 3
+          systemctl is-active wincache
+          test ! -e /var/lib/wincache/updates/pending.deb
+      - name: Protokolle
+        if: always()
+        run: |
+          sudo journalctl -u wincache -u wincache-update --no-pager -n 80 || true
+      - name: Entfernen
+        if: always()
+        run: sudo apt-get purge -y wincache
+
+  windows-install-test:
+    name: Test - Installer, Aufgabenplanung und Update-Aufruf
+    needs: [version, windows]
+    runs-on: ${{ fromJSON(vars.RUNS_ON_WINDOWS || '["windows-latest"]') }}
+    continue-on-error: true
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer
+          path: pkg
+      - name: Installieren
+        shell: pwsh
+        run: |
+          # Testports vorab festlegen; der Installer überschreibt eine vorhandene Konfiguration nicht.
+          $data = Join-Path $env:ProgramData 'WinCache'
+          New-Item -ItemType Directory -Force $data | Out-Null
+          @'
+          listen = "127.0.0.1:18080"
+          admin-listen = "127.0.0.1:18081"
+          update-check-hours = 0
+          data-dir = 'C:\ProgramData\WinCache'
+          log-file = 'C:\ProgramData\WinCache\wincache.log'
+          '@ -replace '(?m)^\s+', '' | Set-Content -Encoding ascii (Join-Path $data 'wincache.toml')
+          $setup = (Get-ChildItem pkg -Filter 'WinCache-Setup-*.exe').FullName
+          $p = Start-Process $setup -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/LOG=$env:RUNNER_TEMP\setup.log"
+          if ($p.ExitCode -ne 0) { throw "Installer-Exitcode $($p.ExitCode)" }
+          if (-not (Get-ScheduledTask -TaskName WinCache)) { throw 'Aufgabe WinCache fehlt' }
+      - name: WinCache läuft
+        shell: pwsh
+        run: |
+          $ok = $false
+          for ($i = 0; $i -lt 40 -and -not $ok; $i++) {
+            try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18081/healthz).StatusCode -eq 200 }
+            catch { Start-Sleep -Milliseconds 500 }
+          }
+          if (-not $ok) { throw 'WinCache antwortet nicht'; }
+          $u = Invoke-RestMethod http://127.0.0.1:18081/api/update
+          $u | ConvertTo-Json -Depth 3
+          if (-not $u.can_install) { throw 'Installation ueber das Web-Interface waere nicht moeglich' }
+          $acl = (Get-Acl 'C:\ProgramData\WinCache').Access | ForEach-Object { $_.IdentityReference.Value }
+          Write-Host "ACL: $($acl -join ', ')"
+          if ($acl -contains 'BUILTIN\Users') { throw 'Datenverzeichnis ist fuer Benutzer lesbar' }
+      - name: Update-Aufruf (Installer per einmaliger SYSTEM-Aufgabe, wie die App es tut)
+        shell: pwsh
+        run: |
+          $dir = 'C:\ProgramData\WinCache\updates'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item (Get-ChildItem pkg -Filter 'WinCache-Setup-*.exe').FullName "$dir\setup.exe"
+          $tr = "$dir\setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=$dir\update.log"
+          schtasks /Create /TN WinCacheUpdate /TR $tr /SC ONCE /ST 00:00 /RU SYSTEM /RL HIGHEST /F
+          if ($LASTEXITCODE -ne 0) { throw 'schtasks /Create fehlgeschlagen' }
+          schtasks /Run /TN WinCacheUpdate
+          if ($LASTEXITCODE -ne 0) { throw 'schtasks /Run fehlgeschlagen' }
+          $done = $false
+          for ($i = 0; $i -lt 90 -and -not $done; $i++) {
+            Start-Sleep -Seconds 2
+            $done = (Test-Path "$dir\update.log") -and ((Get-ScheduledTask -TaskName WinCacheUpdate).State -ne 'Running')
+          }
+          if (-not $done) { throw 'Update-Aufgabe wurde nicht fertig' }
+          Get-Content "$dir\update.log" -Tail 15
+          $ok = $false
+          for ($i = 0; $i -lt 40 -and -not $ok; $i++) {
+            try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18081/healthz).StatusCode -eq 200 }
+            catch { Start-Sleep -Milliseconds 500 }
+          }
+          if (-not $ok) { throw 'WinCache lief nach dem Update nicht wieder an' }
+      - name: Deinstallieren
+        if: always()
+        shell: pwsh
+        run: |
+          $unins = Join-Path ${env:ProgramFiles} 'WinCache\unins000.exe'
+          if (Test-Path $unins) {
+            Start-Process $unins -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          }
+          if (Get-ScheduledTask -TaskName WinCache -ErrorAction SilentlyContinue) { throw 'Aufgabe WinCache wurde nicht entfernt' }
+      - name: Protokolle
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($f in "$env:RUNNER_TEMP\setup.log", 'C:\ProgramData\WinCache\wincache.log', 'C:\ProgramData\WinCache\updates\update.log') {
+            if (Test-Path $f) { Write-Host "=== $f"; Get-Content $f -Tail 60 }
+          }
+
+  release:
+    name: Release veröffentlichen
+    if: github.event_name != 'pull_request'
+    needs: [version, linux, windows]
+    runs-on: ${{ fromJSON(vars.RUNS_ON_LINUX || '["ubuntu-22.04"]') }}
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Prüfsummen
+        working-directory: dist
+        run: |
+          sha256sum wincache_*.deb WinCache-Setup-*.exe > SHA256SUMS
+          cat SHA256SUMS
+      - name: Release erstellen
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Wiederholter Lauf desselben Builds: Dateien ersetzen
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            flags=(--target "$GITHUB_SHA" --title "WinCache $VERSION" --generate-notes)
+            if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); else flags+=(--latest); fi
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+          fi
+      - name: Alte Branch-Vorabversionen aufräumen
+        continue-on-error: true
+        run: |
+          keep="${{ vars.KEEP_PRERELEASES || '10' }}"
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 300 --json tagName,isPrerelease,createdAt \
+            --jq "[.[] | select(.isPrerelease)] | sort_by(.createdAt) | reverse | .[$keep:] | .[].tagName" |
+          while read -r t; do
+            [ -n "$t" ] && gh release delete "$t" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          done

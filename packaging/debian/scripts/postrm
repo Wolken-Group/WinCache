@@ -1,0 +1,25 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+remove | purge)
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+    fi
+    ;;
+esac
+
+case "$1" in
+purge)
+    # Cache, Einstellungen, Admin-Token und Update-Ergebnisse entfernen
+    rm -rf /var/lib/wincache /var/lib/wincache-update
+    if getent passwd wincache >/dev/null 2>&1; then
+        deluser --system wincache >/dev/null 2>&1 || true
+    fi
+    if getent group wincache >/dev/null 2>&1; then
+        delgroup --system wincache >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+
+exit 0
