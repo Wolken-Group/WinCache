@@ -3,7 +3,8 @@
 //! Ablauf: neuestes Release abfragen → passendes Paket wählen (.deb bzw. Windows-Installer) →
 //! SHA-256 gegen die veröffentlichte `SHA256SUMS` prüfen → Paket übergeben.
 //! Linux: Datei `<data-dir>/updates/pending.deb`, ein root-Dienst (systemd path unit) installiert sie.
-//! Windows: einmalige Aufgabe "WinCacheUpdate" (SYSTEM) startet den Inno-Setup-Installer.
+//! Windows: die vom Installer angelegte Aufgabe "WinCacheUpdate" (SYSTEM, nur auf Anforderung) startet den Inno-Setup-Installer;
+//! der Dienst selbst läuft ohne erhöhte Rechte und darf nur diese Aufgabe starten.
 
 use crate::{
     config::VERSION,
@@ -463,36 +464,16 @@ async fn read_limited(resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Befehle, die unter Windows den Installer als einmalige SYSTEM-Aufgabe starten.
+/// Befehle, mit denen unter Windows die vorbereitete Update-Aufgabe (SYSTEM, vom Installer angelegt) gestartet wird.
+/// Der Dienst übergibt nur die Datei `updates\setup.exe`; Aufruf und Rechte legt die Aufgabe fest.
 /// Reine Funktion, damit sie ohne Windows testbar ist.
-pub fn windows_update_commands(installer: &Path, log: &Path) -> Result<Vec<Vec<String>>> {
-    let q = |p: &Path| {
-        let s = p.display().to_string();
-        if s.contains(' ') {
-            format!("\"{s}\"")
-        } else {
-            s
-        }
-    };
-    let tr = format!(
-        "{} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG={}",
-        q(installer),
-        q(log)
-    );
-    if tr.len() > 250 {
-        bail!("Pfad des Datenverzeichnisses ist zu lang für die Aufgabenplanung (/TR max. 261 Zeichen)");
-    }
-    let v = |a: &[&str]| {
-        a.iter()
-            .map(std::string::ToString::to_string)
-            .collect::<Vec<_>>()
-    };
-    let mut create = v(&["schtasks", "/Create", "/TN", WINDOWS_TASK, "/TR"]);
-    create.push(tr);
-    create.extend(v(&[
-        "/SC", "ONCE", "/ST", "00:00", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F",
-    ]));
-    Ok(vec![create, v(&["schtasks", "/Run", "/TN", WINDOWS_TASK])])
+pub fn windows_update_commands() -> Vec<Vec<String>> {
+    vec![vec![
+        "schtasks".to_string(),
+        "/Run".to_string(),
+        "/TN".to_string(),
+        WINDOWS_TASK.to_string(),
+    ]]
 }
 
 async fn run_cmd(args: &[String]) -> Result<()> {
@@ -890,8 +871,7 @@ impl Updater {
         if cfg!(windows) {
             let setup = dir.join("setup.exe");
             fs::rename(&part, &setup).await?;
-            let cmds = windows_update_commands(&setup, &dir.join("update.log"))?;
-            for c in &cmds {
+            for c in &windows_update_commands() {
                 run_cmd(c).await?;
             }
         } else {
@@ -912,14 +892,6 @@ impl Updater {
     pub async fn on_start(&self) {
         let dir = self.updates_dir();
         if cfg!(windows) {
-            let _ = run_cmd(&[
-                "schtasks".into(),
-                "/Delete".into(),
-                "/TN".into(),
-                WINDOWS_TASK.into(),
-                "/F".into(),
-            ])
-            .await;
             let _ = fs::remove_file(dir.join("setup.exe")).await;
         }
         let _ = fs::remove_file(dir.join("download.part")).await;
@@ -1350,28 +1322,12 @@ mod tests {
 
     #[test]
     fn windows_commands() {
-        let cmds = windows_update_commands(
-            Path::new(r"C:\ProgramData\WinCache\updates\setup.exe"),
-            Path::new(r"C:\ProgramData\WinCache\updates\update.log"),
-        )
-        .unwrap();
-        assert_eq!(cmds.len(), 2);
-        let create = &cmds[0];
-        assert_eq!(&create[..2], ["schtasks", "/Create"]);
-        let tr = &create[create.iter().position(|a| a == "/TR").unwrap() + 1];
-        assert!(tr.starts_with(r"C:\ProgramData\WinCache\updates\setup.exe /VERYSILENT"));
-        assert!(tr.contains("/SUPPRESSMSGBOXES") && tr.contains("/NORESTART"));
-        assert!(create.iter().any(|a| a == "SYSTEM"));
-        assert_eq!(cmds[1], ["schtasks", "/Run", "/TN", "WinCacheUpdate"]);
-
-        let spaced = windows_update_commands(
-            Path::new(r"D:\Mein Cache\u\setup.exe"),
-            Path::new(r"D:\Mein Cache\u\update.log"),
-        )
-        .unwrap();
-        assert!(spaced[0].iter().any(|a| a.starts_with("\"D:\\Mein Cache")));
-
-        let long = format!("C:\\{}\\setup.exe", "x".repeat(300));
-        assert!(windows_update_commands(Path::new(&long), Path::new("l.log")).is_err());
+        let cmds = windows_update_commands();
+        assert_eq!(cmds, [["schtasks", "/Run", "/TN", "WinCacheUpdate"]]);
+        // Der Dienst legt keine Aufgaben mit erhöhten Rechten selbst an.
+        assert!(cmds
+            .iter()
+            .flatten()
+            .all(|a| a != "/Create" && a != "SYSTEM"));
     }
 }

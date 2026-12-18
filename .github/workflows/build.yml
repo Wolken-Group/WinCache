@@ -300,25 +300,39 @@ jobs:
           }
           if (-not $ok) { throw 'WinCache wurde nach dem angeforderten Neustart nicht vom Überwacher neu gestartet' }
           if (-not (Get-Process -Id $sup[0].ProcessId -ErrorAction SilentlyContinue)) { throw 'Überwacher wurde beendet' }
-      - name: Update-Aufruf (Installer per einmaliger SYSTEM-Aufgabe, wie die App es tut)
+      - name: Dienstkonto (kein SYSTEM) und Update-Aufgabe
+        shell: pwsh
+        run: |
+          $t = Get-ScheduledTask -TaskName WinCache
+          Write-Host "WinCache-Konto: $($t.Principal.UserId), Stufe: $($t.Principal.RunLevel)"
+          if ($t.Principal.UserId -notmatch 'LOCAL SERVICE|LOKALER DIENST|S-1-5-19') { throw 'WinCache laeuft nicht als LOKALER DIENST' }
+          if ($t.Principal.RunLevel -eq 'Highest') { throw 'WinCache laeuft mit erhoehten Rechten' }
+          $proc = Get-CimInstance Win32_Process -Filter "Name = 'wincache.exe'" | Select-Object -First 1
+          $owner = (Invoke-CimMethod -InputObject $proc -MethodName GetOwner)
+          Write-Host "Prozessbesitzer: $($owner.Domain)\$($owner.User)"
+          if ($owner.User -eq 'SYSTEM') { throw 'Prozess laeuft als SYSTEM' }
+          $u = Get-ScheduledTask -TaskName WinCacheUpdate
+          if ($u.Principal.UserId -notmatch 'SYSTEM|S-1-5-18') { throw 'WinCacheUpdate muss als SYSTEM laufen' }
+          if ($u.Triggers.Count -ne 0) { throw 'WinCacheUpdate darf keinen Ausloeser haben' }
+      - name: Update-Aufruf (vorbereitete SYSTEM-Aufgabe, vom Dienstkonto gestartet wie in der App)
         shell: pwsh
         run: |
           $dir = 'C:\ProgramData\WinCache\updates'
           New-Item -ItemType Directory -Force $dir | Out-Null
           Copy-Item (Get-ChildItem pkg -Filter 'WinCache-Setup-*.exe').FullName "$dir\setup.exe"
-          $tr = "$dir\setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=$dir\update.log"
-          schtasks /Create /TN WinCacheUpdate /TR $tr /SC ONCE /ST 00:00 /RU SYSTEM /RL HIGHEST /F
-          if ($LASTEXITCODE -ne 0) { throw 'schtasks /Create fehlgeschlagen' }
-          schtasks /Run /TN WinCacheUpdate
-          if ($LASTEXITCODE -ne 0) { throw 'schtasks /Run fehlgeschlagen' }
-          # Fertig, sobald der Installer sein Protokoll abgeschlossen hat. Die Aufgabe selbst
-          # räumt das neu gestartete WinCache bereits weg, sie ist dann nicht mehr abfragbar.
+          # Start als LOKALER DIENST (wie der Dienst es tut): einmalige Aufgabe unter diesem Konto fuehrt schtasks /Run aus
+          $a = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\schtasks.exe" -Argument '/Run /TN WinCacheUpdate'
+          $pr = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\LOCAL SERVICE' -LogonType ServiceAccount
+          Register-ScheduledTask -TaskName WinCacheProbeRun -Action $a -Principal $pr -Force | Out-Null
+          Start-ScheduledTask -TaskName WinCacheProbeRun
+          # Fertig, sobald der Installer sein Protokoll abgeschlossen hat.
           $done = $false
           for ($i = 0; $i -lt 90 -and -not $done; $i++) {
             Start-Sleep -Seconds 2
             $log = Get-Content "$dir\update.log" -Raw -ErrorAction SilentlyContinue
             $done = [bool]($log -and $log.Contains('Log closed'))
           }
+          Unregister-ScheduledTask -TaskName WinCacheProbeRun -Confirm:$false -ErrorAction SilentlyContinue
           if (-not $done) { throw 'Update-Aufgabe wurde nicht fertig' }
           Get-Content "$dir\update.log" -Tail 15
           $ok = $false
@@ -330,8 +344,7 @@ jobs:
           $starts = @(Select-String -Path 'C:\ProgramData\WinCache\wincache.log' -Pattern 'startet\s*$').Count
           Write-Host "WinCache-Starts im Protokoll: $starts"
           if ($starts -lt 2) { throw 'WinCache wurde durch das Update nicht neu gestartet' }
-          Start-Sleep -Seconds 3
-          if (Get-ScheduledTask -TaskName WinCacheUpdate -ErrorAction SilentlyContinue) { throw 'Einmalige Update-Aufgabe wurde nicht aufgeraeumt' }
+          if (Test-Path "$dir\setup.exe") { throw 'setup.exe wurde nicht verarbeitet' }
       - name: Deinstallieren
         if: always()
         shell: pwsh
