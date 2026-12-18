@@ -316,18 +316,26 @@ fn build_client(proxy: &str) -> Result<reqwest::Client> {
         .context("HTTP-Client für Updates konnte nicht erstellt werden")
 }
 
+fn is_cert_text(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("certificate") || m.contains("unknownissuer") || m.contains("invalid peer")
+}
+
+pub fn is_cert_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>()
+            .is_some_and(|re| is_cert_text(&format!("{re:?}")))
+    })
+}
+
 /// Fehlertext mit der ganzen Ursachenkette und, bei Verbindungsproblemen, einem Hinweis.
 pub fn describe_error(e: &anyhow::Error) -> String {
     let mut text = format!("{e:#}");
     let mut hint = None;
     for cause in e.chain() {
         if let Some(re) = cause.downcast_ref::<reqwest::Error>() {
-            let msg = format!("{re:?}").to_ascii_lowercase();
-            if msg.contains("certificate")
-                || msg.contains("unknownissuer")
-                || msg.contains("invalid peer")
-            {
-                hint = Some("Das Zertifikat von GitHub wird nicht anerkannt (SSL-Inspektion der Firewall?). Die Zertifizierungsstelle muss im Zertifikatsspeicher des Rechners vertraut sein.");
+            if is_cert_text(&format!("{re:?}")) {
+                hint = Some("Das Zertifikat des Servers konnte nicht geprüft werden. Entweder fehlt dem Rechner das Stammzertifikat der Aussteller-Kette, oder ein Proxy/eine Firewall ersetzt das Zertifikat (Aussteller siehe oben).");
             } else if re.is_connect() || re.is_timeout() || re.is_request() {
                 hint = Some("Läuft der Zugang ins Internet über einen Proxy? Dann unter „Repository und Zugriff ändern“ den Proxy eintragen (der Dienst läuft als SYSTEM und kennt die Proxy-Einstellungen von Benutzern nicht).");
             }
@@ -650,7 +658,14 @@ impl Updater {
     // ----- Abfragen --------------------------------------------------------------
 
     fn get(&self, url: &str, s: &Settings, accept: &str) -> Result<reqwest::RequestBuilder> {
-        let client = self.client.lock().unwrap().clone();
+        // Pro Abfrage neu aufgebaut: ein inzwischen importiertes Zertifikat wirkt ohne Neustart
+        let client = match build_client(&s.proxy) {
+            Ok(c) => {
+                *self.client.lock().unwrap() = c.clone();
+                c
+            }
+            Err(_) => self.client.lock().unwrap().clone(),
+        };
         let mut rb = client
             .get(url)
             .header(reqwest::header::USER_AGENT, format!("wincache/{VERSION}"))
@@ -665,6 +680,50 @@ impl Updater {
         Ok(rb)
     }
 
+    /// Anfrage senden; bei einem Zertifikatsfehler zusätzlich die vom Server gesendete Kette abfragen und
+    /// in die Fehlermeldung aufnehmen.
+    async fn send(
+        &self,
+        rb: reqwest::RequestBuilder,
+        s: &Settings,
+        what: &'static str,
+    ) -> Result<reqwest::Response> {
+        let url = rb
+            .try_clone()
+            .and_then(|r| r.build().ok())
+            .map(|r| r.url().clone());
+        match rb.send().await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                let mut err = anyhow::Error::new(e);
+                if is_cert_error(&err) {
+                    if let Some(note) = self.chain_note(url.as_ref(), s).await {
+                        err = err.context(note);
+                    }
+                }
+                Err(err.context(what))
+            }
+        }
+    }
+
+    async fn chain_note(&self, url: Option<&reqwest::Url>, s: &Settings) -> Option<String> {
+        let url = url?;
+        if url.scheme() != "https" {
+            return None;
+        }
+        if !matches!(s.proxy.as_str(), "" | "direct") {
+            return Some(
+                "Das Zertifikat wurde nicht abgefragt, weil ein Proxy eingestellt ist".into(),
+            );
+        }
+        let host = url.host_str()?;
+        let port = url.port_or_known_default().unwrap_or(443);
+        Some(match crate::certdiag::probe_chain(host, port).await {
+            Ok(p) => crate::certdiag::describe_chain(&p),
+            Err(e) => format!("Das gesendete Zertifikat ließ sich nicht abfragen ({e:#})"),
+        })
+    }
+
     async fn fetch_latest(&self, s: &Settings) -> Result<Found> {
         let api = &self.api;
         let url = if s.prereleases {
@@ -673,11 +732,13 @@ impl Updater {
             format!("{api}/repos/{}/releases/latest", s.repo)
         };
         let resp = self
-            .get(&url, s, "application/vnd.github+json")?
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .context("GitHub nicht erreichbar")?;
+            .send(
+                self.get(&url, s, "application/vnd.github+json")?
+                    .timeout(Duration::from_secs(30)),
+                s,
+                "GitHub nicht erreichbar",
+            )
+            .await?;
         if !resp.status().is_success() {
             return Err(http_error(resp.status(), "Release-Abfrage"));
         }
@@ -771,11 +832,12 @@ impl Updater {
 
     async fn fetch_text(&self, s: &Settings, a: &GhAsset, max: usize) -> Result<String> {
         let resp = self
-            .asset_request(s, a)?
-            .timeout(Duration::from_secs(60))
-            .send()
-            .await
-            .context("Prüfsummen konnten nicht geladen werden")?;
+            .send(
+                self.asset_request(s, a)?.timeout(Duration::from_secs(60)),
+                s,
+                "Prüfsummen konnten nicht geladen werden",
+            )
+            .await?;
         if !resp.status().is_success() {
             return Err(http_error(resp.status(), "Prüfsummen-Download"));
         }
@@ -797,10 +859,8 @@ impl Updater {
             bail!("Paket ist mit {} MiB zu groß", a.size / 1024 / 1024);
         }
         let resp = self
-            .asset_request(s, a)?
-            .send()
-            .await
-            .context("Download fehlgeschlagen")?;
+            .send(self.asset_request(s, a)?, s, "Download fehlgeschlagen")
+            .await?;
         if !resp.status().is_success() {
             return Err(http_error(resp.status(), "Paket-Download"));
         }

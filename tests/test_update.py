@@ -277,6 +277,33 @@ def run(tmp):
     check("Fehler steht auch in der Statusanzeige", "Proxy" in (app.get("/api/update")[1]["last_error"] or ""))
     app.stop()
 
+    # --- Zertifikatsfehler: gesendete Kette wird angezeigt --------------------------------
+    certdir = tmp / "tls"
+    certdir.mkdir(exist_ok=True)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(certdir / "k.pem"),
+                    "-out", str(certdir / "c.pem"), "-days", "2", "-subj", "/CN=Mock Firewall CA",
+                    "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True)
+    tls_srv = subprocess.Popen([sys.executable, "-c", (
+        "import http.server, ssl, sys\n"
+        "class H(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200); self.end_headers(); self.wfile.write(b'{}')\n"
+        "    def log_message(self, *a): pass\n"
+        "c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(sys.argv[1], sys.argv[2])\n"
+        "s = http.server.HTTPServer(('127.0.0.1', 9443), H); s.socket = c.wrap_socket(s.socket, server_side=True)\n"
+        "s.serve_forever()\n"), str(certdir / "c.pem"), str(certdir / "k.pem")], stderr=subprocess.DEVNULL)
+    procs.append(tls_srv)
+    time.sleep(0.8)
+    app = App(tmp, extra=["--update-api", "https://127.0.0.1:9443"])
+    s, j = app.post("/api/update/check", token=None)
+    err = j.get("error", "")
+    check("Zertifikatsfehler wird gemeldet", s == 502 and ("UnknownIssuer" in err or "ertificate" in err), err)
+    check("Fehler zeigt das vom Server gesendete Zertifikat", "Mock Firewall CA" in err and "127.0.0.1:9443" in err, err)
+    check("Fehler nennt die möglichen Ursachen", "Stammzertifikat" in err and "Proxy" in err, err)
+    check("Zertifikatsfehler steht auch in der Statusanzeige", "Mock Firewall CA" in (app.get("/api/update")[1]["last_error"] or ""))
+    app.stop()
+    tls_srv.terminate()
+
     proxy = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_proxy.py"), "9200", "", "github.invalid=127.0.0.1"])
     proxy_auth = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_proxy.py"), "9201", "bob:geheim", "github.invalid=127.0.0.1"])
     procs.extend([proxy, proxy_auth])

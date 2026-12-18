@@ -1,4 +1,5 @@
 mod admin;
+mod certdiag;
 mod config;
 mod evict;
 mod proxy;

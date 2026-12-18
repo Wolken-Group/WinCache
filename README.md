@@ -154,6 +154,11 @@ API-Limit nötig (Leserecht auf *Contents* genügt). Mit `update-lock = true` is
    Beenden von WinCache überlebt) mit `/VERYSILENT`; Protokoll: `C:\ProgramData\WinCache\updates\update.log`.
 5. Nach dem Neustart zeigt WinCache an, ob das Update übernommen wurde.
 
+**Zertifikatsprüfung:** Die Update-Abfrage prüft das Zertifikat von GitHub gegen den Zertifikatsspeicher des Rechners und gegen
+eingebaute Mozilla-Stammzertifikate. Schlägt die Prüfung fehl, zeigt die Fehlermeldung die Zertifikatskette, die der Server
+tatsächlich sendet (Aussteller, Adresse der Verbindung), damit sich fehlende Stammzertifikate von einer Firewall oder einem Proxy
+mit eigenem Zertifikat unterscheiden lassen.
+
 Ohne `.deb`-Installation (z. B. Start aus dem Quelltext) fehlt der Helfer: Updates werden dann nur angezeigt.
 Clients, die gerade vom Cache laden, setzen ihre Downloads nach dem kurzen Neustart per Range-Anfrage fort bzw. fallen auf das
 Microsoft-CDN zurück.
