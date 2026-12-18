@@ -6,6 +6,7 @@
 //! die Werte im Speicher und werden beim nächsten Versuch nachgetragen. Auch bei 3000 Clients entstehen so nur wenige
 //! hundert Zeilenänderungen pro Schreibvorgang.
 
+use crate::util::now_secs;
 use crate::{
     db::{db_error_text, Db},
     settings::Hub,
@@ -43,20 +44,6 @@ pub fn lat_bucket(ms: u32) -> usize {
         .iter()
         .position(|&e| ms <= e)
         .unwrap_or(LAT_EDGES_MS.len())
-}
-
-pub fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-pub fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -242,8 +229,7 @@ impl Metrics {
             r.push_back(LogEntry {
                 t: e.ts
                     .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0),
+                    .map_or(0, |d| d.as_millis() as u64),
                 client: e.client.to_string(),
                 method: e.method.clone(),
                 host: e.host.clone(),
@@ -425,8 +411,7 @@ struct Agg {
 
 fn secs_of(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 fn st(secs: i64) -> SystemTime {

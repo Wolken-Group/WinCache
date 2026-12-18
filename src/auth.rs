@@ -412,7 +412,7 @@ impl Auth {
             bad(&mut r, "Bitte den Benutzernamen eingeben.");
             return r;
         }
-        if n > 256 || t.chars().any(|c| c.is_control()) {
+        if n > 256 || t.chars().any(char::is_control) {
             bad(&mut r, "Der Benutzername ist ungültig.");
             return r;
         }
@@ -723,11 +723,11 @@ impl Auth {
         if m.len() > 2000 {
             m.retain(|_, v| {
                 now.duration_since(v.since).as_secs() <= WINDOW_MIN * 60
-                    || v.until.map(|b| b >= now).unwrap_or(false)
+                    || v.until.is_some_and(|b| b >= now)
             });
         }
         if m.len() > 20_000 {
-            m.retain(|_, v| v.until.map(|b| b >= now).unwrap_or(false));
+            m.retain(|_, v| v.until.is_some_and(|b| b >= now));
         }
         if m.len() > 40_000 {
             m.clear();

@@ -1,7 +1,4 @@
-use crate::{
-    metrics::{now_secs, SweepInfo},
-    proxy::App,
-};
+use crate::{metrics::SweepInfo, proxy::App, util::now_secs};
 use std::{sync::Arc, time::Duration};
 
 /// Aufräumen und Verdrängen (blockierend): veraltete Generationen/.part-Dateien entfernen,

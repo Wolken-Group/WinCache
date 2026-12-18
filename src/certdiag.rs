@@ -103,7 +103,7 @@ pub async fn probe_chain(host: &str, port: u16) -> Result<Probe> {
             .get_ref()
             .1
             .peer_certificates()
-            .map(|c| c.to_vec())
+            .map(<[rustls::pki_types::CertificateDer<'_>]>::to_vec)
             .unwrap_or_default();
         Ok::<_, anyhow::Error>((peer, certs))
     };

@@ -1,13 +1,13 @@
 //! Abfragen für das Dashboard (PostgreSQL). Alle Auswertungen laufen in der Datenbank; das Web-Interface
 //! bekommt nur fertig aggregierte, seitenweise Ausschnitte (auch bei 3000 Clients bleiben Antworten klein).
 
+use crate::util::now_secs_i64;
 use crate::{
     db::{db_error_text, Db},
     metrics::{LAT_BUCKETS, LAT_EDGES_MS},
 };
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn me(e: tokio_postgres::Error) -> anyhow::Error {
     anyhow!("{}", db_error_text(&e))
@@ -17,13 +17,6 @@ async fn conn(db: &Db) -> Result<deadpool_postgres::Object> {
     db.get()
         .await
         .map_err(|e| anyhow!("Datenbank nicht erreichbar: {e}"))
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,7 +68,7 @@ pub fn range(name: &str) -> Option<Range> {
 /// Zeitreihe (Anfragen, Treffer, Bytes, Latenz) in gleich breiten Abschnitten.
 pub async fn series(db: &Db, r: Range) -> Result<Value> {
     let c = conn(db).await?;
-    let since = ((now() - r.secs) / r.step) * r.step;
+    let since = ((now_secs_i64() - r.secs) / r.step) * r.step;
     let rows = c
         .query(
             "SELECT (extract(epoch FROM ts)::bigint / $1) * $1 AS t,
@@ -114,13 +107,12 @@ pub async fn series(db: &Db, r: Range) -> Result<Value> {
     // lückenlos: Abschnitte ohne Anfragen erscheinen als Nullen
     let mut points = Vec::new();
     let mut t = since;
-    let end = now();
+    let end = now_secs_i64();
     while t <= end {
         let v = by_t.get(&t).cloned().unwrap_or_else(|| vec![0; 10]);
         let (p50, p95) = lat
             .get(&t)
-            .map(|b| (percentile(b, 0.5), percentile(b, 0.95)))
-            .unwrap_or((None, None));
+            .map_or((None, None), |b| (percentile(b, 0.5), percentile(b, 0.95)));
         points.push(json!({
             "t": t, "requests": v[0], "hits": v[1], "misses": v[2], "bypass": v[3], "denied": v[4],
             "errors": v[5], "served": v[6], "hit_bytes": v[7], "upstream": v[8], "max_active": v[9],
@@ -155,7 +147,7 @@ pub fn percentile(b: &[i64; LAT_BUCKETS], p: f64) -> Option<u32> {
 /// Summen über den Zeitraum plus Zahl der Clients.
 pub async fn summary(db: &Db, r: Range) -> Result<Value> {
     let c = conn(db).await?;
-    let since = (now() - r.secs) as f64;
+    let since = (now_secs_i64() - r.secs) as f64;
     let row = c
         .query_one(
             "SELECT coalesce(sum(requests),0)::bigint, coalesce(sum(hits),0)::bigint, coalesce(sum(misses),0)::bigint,
@@ -229,7 +221,7 @@ pub async fn clients(
         .query(
             &sql,
             &[
-                &((now() - r.secs) as f64),
+                &((now_secs_i64() - r.secs) as f64),
                 &like,
                 &per,
                 &(page.max(0) * per),
@@ -237,7 +229,7 @@ pub async fn clients(
         )
         .await
         .map_err(me)?;
-    let total = rows.first().map(|x| x.get::<_, i64>(9)).unwrap_or(0);
+    let total = rows.first().map_or(0, |x| x.get::<_, i64>(9));
     let items: Vec<Value> = rows
         .iter()
         .map(|x| {
@@ -259,7 +251,7 @@ pub async fn hosts(db: &Db, r: Range) -> Result<Value> {
                     sum(errors)::bigint, sum(bytes_served)::bigint, sum(bytes_hit)::bigint, sum(bytes_upstream)::bigint
              FROM host_hourly WHERE hour >= date_trunc('hour', to_timestamp($1::float8))
              GROUP BY host ORDER BY sum(bytes_served) DESC LIMIT 100",
-            &[&((now() - r.secs) as f64)],
+            &[&((now_secs_i64() - r.secs) as f64)],
         )
         .await
         .map_err(me)?;
@@ -290,7 +282,7 @@ pub async fn top_objects(db: &Db, r: Range, sort: &str) -> Result<Value> {
     );
     let c = conn(db).await?;
     let rows = c
-        .query(&sql, &[&((now() - r.secs) as f64)])
+        .query(&sql, &[&((now_secs_i64() - r.secs) as f64)])
         .await
         .map_err(me)?;
     let items: Vec<Value> = rows
@@ -340,7 +332,7 @@ pub async fn requests(db: &Db, f: &ReqFilter) -> Result<Value> {
                AND (NOT $6 OR cache = 'ERROR' OR status >= 400)
              ORDER BY ts DESC LIMIT $7 OFFSET $8",
             &[
-                &((now() - f.hours.clamp(1, 24 * 90) * 3600) as f64),
+                &((now_secs_i64() - f.hours.clamp(1, 24 * 90) * 3600) as f64),
                 &f.client.as_deref().and_then(clean_ip_query),
                 &f.host.as_deref().map(like_escape),
                 &f.path.as_deref().map(like_escape),

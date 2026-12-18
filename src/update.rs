@@ -7,8 +7,8 @@
 
 use crate::{
     config::VERSION,
-    metrics::now_secs,
     settings::{Hub, Snapshot},
+    util::now_secs,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
@@ -33,9 +33,10 @@ const WINDOWS_TASK: &str = "WinCacheUpdate";
 /// Pfad des Update-Helfers (root-Dienst), den das deb-Paket mitbringt.
 /// `WINCACHE_APPLY_HELPER` überschreibt ihn (Tests).
 fn helper_path() -> PathBuf {
-    std::env::var_os("WINCACHE_APPLY_HELPER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/lib/wincache/apply-update"))
+    std::env::var_os("WINCACHE_APPLY_HELPER").map_or_else(
+        || PathBuf::from("/usr/lib/wincache/apply-update"),
+        PathBuf::from,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -481,7 +482,11 @@ pub fn windows_update_commands(installer: &Path, log: &Path) -> Result<Vec<Vec<S
     if tr.len() > 250 {
         bail!("Pfad des Datenverzeichnisses ist zu lang für die Aufgabenplanung (/TR max. 261 Zeichen)");
     }
-    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let v = |a: &[&str]| {
+        a.iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+    };
     let mut create = v(&["schtasks", "/Create", "/TN", WINDOWS_TASK, "/TR"]);
     create.push(tr);
     create.extend(v(&[
@@ -503,7 +508,7 @@ async fn run_cmd(args: &[String]) -> Result<()> {
         bail!(
             "{} {} fehlgeschlagen: {}",
             args[0],
-            args.get(1).map(String::as_str).unwrap_or(""),
+            args.get(1).map_or("", String::as_str),
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
@@ -541,8 +546,7 @@ impl Updater {
             first_check_secs: env_num("WINCACHE_UPDATE_FIRST_CHECK_SECS", 30),
             data_dir,
             result_dir: std::env::var_os("WINCACHE_UPDATE_RESULT_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/var/lib/wincache-update")),
+                .map_or_else(|| PathBuf::from("/var/lib/wincache-update"), PathBuf::from),
             state: Mutex::default(),
             busy: AsyncMutex::new(()),
         })

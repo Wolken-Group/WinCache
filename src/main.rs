@@ -15,6 +15,7 @@ mod statsq;
 mod store;
 mod tls;
 mod update;
+mod util;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -110,7 +111,7 @@ fn main() -> ExitCode {
                     let _ = writeln!(
                         f,
                         "{} Fehler beim Start (Version {VERSION}): {e:#}",
-                        metrics::now_secs()
+                        util::now_secs()
                     );
                 }
             }

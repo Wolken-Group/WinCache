@@ -2,11 +2,12 @@ use crate::{
     auth::Auth,
     config::{Boot, VERSION},
     db::Db,
-    metrics::{now_millis, now_secs, GuardedBody, Kind, Metrics, Recorder},
+    metrics::{GuardedBody, Kind, Metrics, Recorder},
     settings::{Hub, Snapshot},
     store::{Meta, ObjInfo, Store},
     tls::TlsState,
     update::Updater,
+    util::{now_millis, now_secs},
 };
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
@@ -627,8 +628,7 @@ pub async fn handle(
         .headers()
         .get("x-cache")
         .and_then(|v| v.to_str().ok())
-        .map(Kind::from_header)
-        .unwrap_or(Kind::Other);
+        .map_or(Kind::Other, Kind::from_header);
     let (parts, body) = resp.into_parts();
     let rec = Recorder {
         metrics: app.metrics.clone(),
