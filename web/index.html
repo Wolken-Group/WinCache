@@ -239,12 +239,16 @@
         <label for="updToken">GitHub-Token</label>
         <input type="password" id="updToken" autocomplete="off" spellcheck="false">
         <div class="full muted" id="updTokenHint">Optional. Nur für private Repositories oder ein höheres API-Limit nötig (Leserecht „Contents“ genügt). Leer lassen = unverändert.</div>
+        <label for="updProxy">Proxy</label>
+        <input type="text" id="updProxy" placeholder="http://proxy.firma.example:3128" autocomplete="off" spellcheck="false">
+        <div class="full muted" id="updProxyHint">Leer = Einstellung des Systems (HTTPS_PROXY u. a.), <code>direct</code> = ohne Proxy. Der Dienst läuft als SYSTEM und kennt die Proxy-Einstellungen von Benutzern nicht; ein Proxy mit Anmeldung lässt sich als <code>http://Benutzer:Kennwort@Server:Port</code> eintragen.</div>
         <div class="full check"><input type="checkbox" id="updPre"><label for="updPre" style="color:inherit">Auch Vorabversionen (Branch-Builds) anbieten</label></div>
         <div class="full check"><input type="checkbox" id="updAuto"><label for="updAuto" style="color:inherit">Gefundene Updates automatisch installieren</label></div>
       </div>
       <div class="actions">
         <button class="btn primary" id="btnUpdSave">Speichern</button>
         <button class="btn danger" id="btnUpdTokenClear">Token entfernen</button>
+        <button class="btn" id="btnUpdProxyClear">Proxy zurücksetzen</button>
       </div>
     </details>
   </div>
@@ -550,11 +554,13 @@ function renderUpdate(u) {
   if (latest) $("#updNotes").textContent = latest.notes || "";
 
   const locked = u.lock;
-  for (const id of ["#updRepo", "#updToken", "#updPre", "#updAuto", "#btnUpdSave", "#btnUpdTokenClear"]) $(id).disabled = locked || !writeEnabled;
+  for (const id of ["#updRepo", "#updToken", "#updProxy", "#updPre", "#updAuto", "#btnUpdSave", "#btnUpdTokenClear", "#btnUpdProxyClear"]) $(id).disabled = locked || !writeEnabled;
   if (locked) $("#updSettings").querySelector("summary").textContent = "Repository und Zugriff (gesperrt)";
   if (!updFormFilled || !$("#updSettings").open) {
     $("#updRepo").value = u.repo; $("#updPre").checked = u.prereleases; $("#updAuto").checked = u.auto;
     $("#updToken").value = ""; $("#updToken").placeholder = u.token_set ? "gesetzt – zum Ändern neuen Token eingeben" : "nicht gesetzt";
+    $("#updProxy").value = u.proxy_has_credentials ? "" : (u.proxy || "");
+    $("#updProxy").placeholder = u.proxy_has_credentials ? `mit Zugangsdaten gesetzt (${u.proxy}) – zum Ändern neu eingeben` : "http://proxy.firma.example:3128";
     updFormFilled = true;
   }
   clearTimeout(updTimer);
@@ -587,12 +593,18 @@ async function saveUpdateSettings(extra, okMsg) {
   const body = { repo: $("#updRepo").value.trim(), prereleases: $("#updPre").checked, auto: $("#updAuto").checked, ...extra };
   const tok = $("#updToken").value.trim();
   if (tok && !("token" in extra)) body.token = tok;
+  const px = $("#updProxy").value.trim();
+  if (!("proxy" in extra) && (px || !(upd && upd.proxy_has_credentials))) body.proxy = px;
   const j = await write("/api/update/settings", null, body);
   if (j) { toast(okMsg); updFormFilled = false; renderUpdate(j); $("#btnUpdCheck").click(); }
 }
 $("#btnUpdSave").addEventListener("click", () => saveUpdateSettings({}, "Einstellungen gespeichert"));
 $("#btnUpdTokenClear").addEventListener("click", () => {
   if (confirm("Gespeicherten GitHub-Token entfernen?")) saveUpdateSettings({ token: "" }, "Token entfernt");
+});
+
+$("#btnUpdProxyClear").addEventListener("click", () => {
+  if (confirm("Proxy-Einstellung zurücksetzen (Systemeinstellung verwenden)?")) saveUpdateSettings({ proxy: "" }, "Proxy zurückgesetzt");
 });
 
 /* ---------- Start ---------- */

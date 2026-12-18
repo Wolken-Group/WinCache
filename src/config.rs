@@ -85,8 +85,9 @@ pub struct Config {
     #[arg(long, env = "WINCACHE_MAX_SIZE_MB", default_value_t = 102_400)]
     pub max_size_mb: u64,
 
-    /// Slice-Größe in KiB (Teilstücke, die einzeln geladen und gespeichert werden)
-    #[arg(long, default_value_t = 4096)]
+    /// Slice-Größe in KiB (Teilstücke, die einzeln geladen und gespeichert werden).
+    /// Standard 1024 = die Piece-Größe der Delivery Optimization: Jede Client-Anfrage entspricht genau einem Slice.
+    #[arg(long, default_value_t = 1024)]
     pub slice_kb: u64,
 
     /// Objekte älter als so viele Tage werden neu geladen
@@ -124,6 +125,11 @@ pub struct Config {
     /// Optionaler GitHub-Token (für private Repositories / höheres API-Limit); im Web-Interface änderbar
     #[arg(long, env = "WINCACHE_UPDATE_TOKEN", hide_env_values = true)]
     pub update_token: Option<String>,
+
+    /// Proxy für die Update-Funktion (http://Server:Port, ggf. mit Zugangsdaten) oder "direct" für keinen Proxy;
+    /// leer = Einstellungen des Systems (HTTPS_PROXY u. a.). Im Web-Interface änderbar.
+    #[arg(long, env = "WINCACHE_UPDATE_PROXY", hide_env_values = true)]
+    pub update_proxy: Option<String>,
 
     /// Basis-URL der GitHub-API (GitHub Enterprise oder Tests)
     #[arg(

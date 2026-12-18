@@ -208,6 +208,8 @@ pub struct Settings {
     pub token: Option<String>,
     pub prereleases: bool,
     pub auto: bool,
+    /// Leer = Einstellungen des Systems (HTTPS_PROXY u. a.), `direct` = ohne Proxy, sonst eine Proxy-URL.
+    pub proxy: String,
 }
 
 /// Was im Web-Interface geändert wurde (settings.json im Datenverzeichnis); überschreibt die Konfiguration.
@@ -217,6 +219,7 @@ struct Persisted {
     token: Option<String>,
     prereleases: Option<bool>,
     auto: Option<bool>,
+    proxy: Option<String>,
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -226,6 +229,8 @@ pub struct SettingsReq {
     pub token: Option<String>,
     pub prereleases: Option<bool>,
     pub auto: Option<bool>,
+    /// Leerer Text = Systemeinstellung, `direct` = ohne Proxy, sonst Proxy-URL (http://host:port).
+    pub proxy: Option<String>,
 }
 
 /// Akzeptiert `Owner/Name` sowie `https://github.com/Owner/Name(.git)`.
@@ -250,6 +255,89 @@ pub fn normalize_repo(input: &str) -> Result<String> {
         Some((o, n)) if ok_part(o) && ok_part(n) => Ok(format!("{o}/{n}")),
         _ => bail!("Repository muss die Form Besitzer/Name haben (z. B. Wolken-Group/WinCache)"),
     }
+}
+
+/// Prüft die Proxy-Einstellung und gibt die bereinigte Form zurück ("", "direct" oder eine URL).
+pub fn normalize_proxy(input: &str) -> Result<String> {
+    let t = input.trim();
+    if t.is_empty() {
+        return Ok(String::new());
+    }
+    if matches!(
+        t.to_ascii_lowercase().as_str(),
+        "direct" | "direkt" | "none"
+    ) {
+        return Ok("direct".into());
+    }
+    if t.len() > 300 || !t.chars().all(|c| c.is_ascii_graphic()) {
+        bail!("Proxy-Adresse enthält ungültige Zeichen");
+    }
+    let with_scheme = if t.contains("://") {
+        t.to_string()
+    } else {
+        format!("http://{t}")
+    };
+    let url = reqwest::Url::parse(&with_scheme)
+        .map_err(|_| anyhow!("Proxy-Adresse ist ungültig (erwartet: http://Server:Port)"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("Proxy-Adresse muss mit http:// oder https:// beginnen");
+    }
+    match url.host_str() {
+        Some(h) if !h.is_empty() => {}
+        _ => bail!("Proxy-Adresse enthält keinen Servernamen"),
+    }
+    reqwest::Proxy::all(url.as_str())
+        .map_err(|e| anyhow!("Proxy-Adresse nicht verwendbar: {e}"))?;
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Proxy-Adresse ohne Zugangsdaten (für die Anzeige).
+pub fn mask_proxy(p: &str) -> (String, bool) {
+    match reqwest::Url::parse(p) {
+        Ok(mut u) if !u.username().is_empty() || u.password().is_some() => {
+            let _ = u.set_username("***");
+            let _ = u.set_password(None);
+            (u.as_str().trim_end_matches('/').to_string(), true)
+        }
+        _ => (p.to_string(), false),
+    }
+}
+
+fn build_client(proxy: &str) -> Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60));
+    match proxy {
+        "" => {}
+        "direct" => b = b.no_proxy(),
+        url => b = b.proxy(reqwest::Proxy::all(url).context("Proxy-Adresse nicht verwendbar")?),
+    }
+    b.build()
+        .context("HTTP-Client für Updates konnte nicht erstellt werden")
+}
+
+/// Fehlertext mit der ganzen Ursachenkette und, bei Verbindungsproblemen, einem Hinweis.
+pub fn describe_error(e: &anyhow::Error) -> String {
+    let mut text = format!("{e:#}");
+    let mut hint = None;
+    for cause in e.chain() {
+        if let Some(re) = cause.downcast_ref::<reqwest::Error>() {
+            let msg = format!("{re:?}").to_ascii_lowercase();
+            if msg.contains("certificate")
+                || msg.contains("unknownissuer")
+                || msg.contains("invalid peer")
+            {
+                hint = Some("Das Zertifikat von GitHub wird nicht anerkannt (SSL-Inspektion der Firewall?). Die Zertifizierungsstelle muss im Zertifikatsspeicher des Rechners vertraut sein.");
+            } else if re.is_connect() || re.is_timeout() || re.is_request() {
+                hint = Some("Läuft der Zugang ins Internet über einen Proxy? Dann unter „Repository und Zugriff ändern“ den Proxy eintragen (der Dienst läuft als SYSTEM und kennt die Proxy-Einstellungen von Benutzern nicht).");
+            }
+        }
+    }
+    if let Some(h) = hint {
+        text.push_str(" – ");
+        text.push_str(h);
+    }
+    text
 }
 
 fn validate_token(t: &str) -> Result<()> {
@@ -327,7 +415,7 @@ pub struct Updater {
     data_dir: PathBuf,
     /// Hier legt der root-Helfer (Linux) das Ergebnis der Installation ab.
     result_dir: PathBuf,
-    client: reqwest::Client,
+    client: Mutex<reqwest::Client>,
     settings: Mutex<Settings>,
     state: Mutex<State>,
     busy: AsyncMutex<()>,
@@ -405,16 +493,15 @@ async fn run_cmd(args: &[String]) -> Result<()> {
 
 impl Updater {
     pub fn new(cfg: &Config) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(60))
-            .build()
-            .context("HTTP-Client für Updates konnte nicht erstellt werden")?;
+        let proxy =
+            normalize_proxy(cfg.update_proxy.as_deref().unwrap_or("")).context("update-proxy")?;
+        let client = build_client(&proxy)?;
         let base = Settings {
             repo: cfg.update_repo.clone(),
             token: cfg.update_token.clone().filter(|t| !t.is_empty()),
             prereleases: cfg.update_prereleases,
             auto: cfg.update_auto,
+            proxy,
         };
         let u = Self {
             api: cfg.update_api.trim_end_matches('/').to_string(),
@@ -426,7 +513,7 @@ impl Updater {
             result_dir: std::env::var_os("WINCACHE_UPDATE_RESULT_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/var/lib/wincache-update")),
-            client,
+            client: Mutex::new(client),
             settings: Mutex::new(base),
             state: Mutex::default(),
             busy: AsyncMutex::new(()),
@@ -464,6 +551,12 @@ impl Updater {
         }
         if let Some(v) = p.auto {
             s.auto = v;
+        }
+        if let Some(px) = p.proxy.as_deref().and_then(|x| normalize_proxy(x).ok()) {
+            if let Ok(c) = build_client(&px) {
+                *self.client.lock().unwrap() = c;
+                s.proxy = px;
+            }
         }
     }
 
@@ -508,6 +601,8 @@ impl Updater {
         if let Some(t) = token {
             validate_token(t)?;
         }
+        let proxy = req.proxy.as_deref().map(normalize_proxy).transpose()?;
+        let new_client = proxy.as_deref().map(build_client).transpose()?;
 
         let mut p = self.load_persisted();
         let mut s = self.settings.lock().unwrap();
@@ -526,6 +621,11 @@ impl Updater {
         if let Some(v) = req.auto {
             p.auto = Some(v);
             s.auto = v;
+        }
+        if let (Some(px), Some(c)) = (proxy, new_client) {
+            p.proxy = Some(px.clone());
+            s.proxy = px;
+            *self.client.lock().unwrap() = c;
         }
         drop(s);
         self.save_persisted(&p)
@@ -550,8 +650,8 @@ impl Updater {
     // ----- Abfragen --------------------------------------------------------------
 
     fn get(&self, url: &str, s: &Settings, accept: &str) -> Result<reqwest::RequestBuilder> {
-        let mut rb = self
-            .client
+        let client = self.client.lock().unwrap().clone();
+        let mut rb = client
             .get(url)
             .header(reqwest::header::USER_AGENT, format!("wincache/{VERSION}"))
             .header(reqwest::header::ACCEPT, accept)
@@ -654,7 +754,7 @@ impl Updater {
                 Ok(())
             }
             Err(e) => {
-                st.last_error = Some(e.to_string());
+                st.last_error = Some(describe_error(&e));
                 Err(e)
             }
         }
@@ -750,7 +850,7 @@ impl Updater {
         }
         match &res {
             Ok(_) => st.last_error = None,
-            Err(e) => st.last_error = Some(e.to_string()),
+            Err(e) => st.last_error = Some(describe_error(e)),
         }
         res
     }
@@ -918,11 +1018,14 @@ impl Updater {
                     if auto && available && !self.notify_only && self.can_apply() {
                         tracing::info!("Neue Version gefunden, installiere automatisch …");
                         if let Err(e) = self.install().await {
-                            tracing::warn!("Automatisches Update fehlgeschlagen: {e}");
+                            tracing::warn!(
+                                "Automatisches Update fehlgeschlagen: {}",
+                                describe_error(&e)
+                            );
                         }
                     }
                 }
-                Err(e) => tracing::warn!("Update-Prüfung: {e}"),
+                Err(e) => tracing::warn!("Update-Prüfung: {}", describe_error(&e)),
             }
             tokio::time::sleep(Duration::from_secs(self.check_hours.saturating_mul(3600))).await;
         }
@@ -951,6 +1054,8 @@ impl Updater {
             "token_set": s.token.is_some(),
             "prereleases": s.prereleases,
             "auto": s.auto,
+            "proxy": mask_proxy(&s.proxy).0,
+            "proxy_has_credentials": mask_proxy(&s.proxy).1,
             "api": self.api,
             "lock": self.lock,
             "notify_only": self.notify_only,
@@ -1184,6 +1289,28 @@ mod tests {
     }
 
     #[test]
+    fn proxy_values_are_normalized_and_masked() {
+        assert_eq!(normalize_proxy("").unwrap(), "");
+        assert_eq!(normalize_proxy(" Direkt ").unwrap(), "direct");
+        assert_eq!(normalize_proxy("p:8080").unwrap(), "http://p:8080");
+        assert_eq!(
+            normalize_proxy("https://u:p@px.example:3128/").unwrap(),
+            "https://u:p@px.example:3128"
+        );
+        for bad in ["ftp://p:1", "http://", "http://a b", "socks5://p:1"] {
+            assert!(normalize_proxy(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            mask_proxy("http://u:geheim@px:1"),
+            ("http://***@px:1".to_string(), true)
+        );
+        assert_eq!(
+            mask_proxy("http://px:1"),
+            ("http://px:1".to_string(), false)
+        );
+    }
+
+    #[test]
     fn settings_are_persisted_and_validated() {
         let (u, dir) = test_updater("settings");
         assert_eq!(u.settings().repo, crate::config::DEFAULT_UPDATE_REPO);
@@ -1192,8 +1319,10 @@ mod tests {
             token: Some(" abc123 ".into()),
             prereleases: Some(true),
             auto: None,
+            proxy: Some(" proxy.example:3128 ".into()),
         })
         .unwrap();
+        assert_eq!(u.settings().proxy, "http://proxy.example:3128");
         let s = u.settings();
         assert_eq!(
             (s.repo.as_str(), s.token.as_deref(), s.prereleases, s.auto),

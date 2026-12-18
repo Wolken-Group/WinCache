@@ -17,7 +17,7 @@ http://<cache-server>/<Pfad des Microsoft-CDN>?<Query>&cacheHostOrigin=<Microsof
 Der Server
 
 1. prüft den Host (`cacheHostOrigin`) gegen eine **Allowlist** (kein offener Proxy),
-2. lädt fehlende Teile in **Slices** (Standard 4 MiB) vom Microsoft-Server und speichert sie auf der Platte,
+2. lädt fehlende Teile in **Slices** (Standard 1 MiB, entspricht der Piece-Größe der Delivery Optimization) vom Microsoft-Server und speichert sie auf der Platte,
 3. beantwortet Anfragen **range-fähig** (`206 Partial Content`), auch während ein Download noch läuft,
 4. fasst **parallele Anfragen** für dasselbe Stück zusammen (nur ein Download vom Internet),
 5. verdrängt bei Platzmangel die am längsten nicht genutzten Objekte (LRU).
@@ -92,7 +92,7 @@ update-repo = "Wolken-Group/WinCache"
 | `--cache-dir` | `<data-dir>/cache` | Speicherort des Caches |
 | `--log-file` | – (stderr) | Logdatei mit Rotation (5 MiB, 3 alte Dateien) |
 | `--max-size-mb` | `102400` | Maximale Cachegröße (MiB), danach wird verdrängt |
-| `--slice-kb` | `4096` | Größe der Teilstücke |
+| `--slice-kb` | `1024` | Größe der Teilstücke |
 | `--max-age-days` | `30` | Objekte werden nach dieser Zeit neu geladen |
 | `--allow-host` | – | Zusätzlich erlaubtes Host-Suffix (mehrfach möglich) |
 | `--bypass-host` | – | Host, der nur durchgereicht und nie gecacht wird (mehrfach möglich) |
@@ -100,6 +100,7 @@ update-repo = "Wolken-Group/WinCache"
 | `--sweep-secs` | `600` | Intervall für Aufräumen und Verdrängen |
 | `--update-repo` | `Wolken-Group/WinCache` | GitHub-Repository für Updates |
 | `--update-token` | – | GitHub-Token (private Repositories, höheres API-Limit) |
+| `--update-proxy` | – | Proxy für die Update-Abfrage (`http://Server:Port`, `direct` = ohne Proxy; leer = Systemeinstellung, `HTTPS_PROXY`). Auch im Web-Interface änderbar |
 | `--update-api` | `https://api.github.com` | API-Adresse (GitHub Enterprise) |
 | `--update-prereleases` | – | Auch Vorabversionen (Branch-Builds) anbieten |
 | `--update-auto` | – | Neue Versionen automatisch installieren |

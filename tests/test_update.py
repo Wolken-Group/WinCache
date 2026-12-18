@@ -69,8 +69,10 @@ class App:
         self.admin = f"http://127.0.0.1:{port + 1}"
         self.token = token
         args = [BIN, "--listen", f"127.0.0.1:{port}", "--admin-listen", f"127.0.0.1:{port + 1}",
-                "--data-dir", str(self.tmp / "data"), "--update-api", GH,
+                "--data-dir", str(self.tmp / "data"),
                 "--log-file", str(self.tmp / "app.log")]
+        if "--update-api" not in extra:
+            args += ["--update-api", GH]
         if "--update-check-hours" not in extra:
             args += ["--update-check-hours", "0"]
         if token:
@@ -267,6 +269,61 @@ def run(tmp):
     app.post("/api/update/settings", {"auto": False, "repo": "Org/public", "token": ""})
     app.stop()
 
+    # --- Fehlerursache und Proxy ------------------------------------------------------------
+    app = App(tmp, extra=["--update-api", "http://127.0.0.1:9"])  # nichts hört auf Port 9
+    s, j = app.post("/api/update/check", token=None)
+    check("Fehler nennt die Ursache, nicht nur 'GitHub nicht erreichbar'", s == 502 and "GitHub nicht erreichbar" in j.get("error", "") and ("onnect" in j["error"] or "refused" in j["error"].lower()), str(j.get("error")))
+    check("Fehler enthält den Proxy-Hinweis", "Proxy" in j.get("error", ""), str(j.get("error")))
+    check("Fehler steht auch in der Statusanzeige", "Proxy" in (app.get("/api/update")[1]["last_error"] or ""))
+    app.stop()
+
+    proxy = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_proxy.py"), "9200", "", "github.invalid=127.0.0.1"])
+    proxy_auth = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_proxy.py"), "9201", "bob:geheim", "github.invalid=127.0.0.1"])
+    procs.extend([proxy, proxy_auth])
+    time.sleep(0.8)
+    shutil.rmtree(data, ignore_errors=True)
+    api = "http://github.invalid:9100"
+    app = App(tmp, extra=["--update-api", api, "--update-repo", "Org/public"])
+    s, j = app.post("/api/update/check", token=None)
+    check("ohne Proxy ist der API-Name nicht erreichbar", s == 502, str(j.get("error")))
+    for bad in ["ftp://x:1", "http://", "http://a b:1", "x" * 400]:
+        check(f"ungültiger Proxy abgelehnt ({bad[:14]})", app.post("/api/update/settings", {"proxy": bad})[0] == 400)
+    s, j = app.post("/api/update/settings", {"proxy": "127.0.0.1:9200"})
+    check("Proxy ohne Schema wird als http:// übernommen", s == 200 and j["proxy"] == "http://127.0.0.1:9200" and not j["proxy_has_credentials"], str(j))
+    s, j = app.post("/api/update/check", token=None)
+    check("Prüfung läuft über den Proxy", s == 200 and j["update_available"] is True, str(j.get("error")))
+    plog = http("GET", "http://127.0.0.1:9200/__log")[1]
+    check("Proxy hat die API-Anfrage gesehen", any("github.invalid:9100/repos/Org/public/releases/latest" in u for u in plog), str(plog))
+    check("Proxy-Einstellung ohne Token ändern nicht möglich", app.post("/api/update/settings", {"proxy": ""}, token="falsch")[0] == 401)
+    app.stop()
+    app = App(tmp, extra=["--update-api", api])
+    check("Proxy bleibt nach dem Neustart gespeichert", app.get("/api/update")[1]["proxy"] == "http://127.0.0.1:9200")
+    # Proxy mit Anmeldung: Zugangsdaten werden nie angezeigt
+    s, j = app.post("/api/update/settings", {"proxy": "http://bob:geheim@127.0.0.1:9201"})
+    check("Proxy-Zugangsdaten werden in der Anzeige verborgen", s == 200 and "geheim" not in json.dumps(j) and j["proxy_has_credentials"] and j["proxy"] == "http://***@127.0.0.1:9201", str(j))
+    s, j = app.post("/api/update/check", token=None)
+    check("Proxy mit Anmeldung funktioniert", s == 200 and j["update_available"] is True, str(j.get("error")))
+    s, j = app.post("/api/update/settings", {"proxy": "http://bob:falsch@127.0.0.1:9201"})
+    s, j = app.post("/api/update/check", token=None)
+    check("falsche Proxy-Zugangsdaten werden gemeldet", s == 502 and "407" in j.get("error", ""), str(j.get("error")))
+    check("Zugangsdaten stehen nicht im Log", "geheim" not in (tmp / "app.log").read_text() and "falsch@" not in (tmp / "app.log").read_text())
+    s, j = app.post("/api/update/settings", {"proxy": ""})
+    check("Proxy zurücksetzen", s == 200 and j["proxy"] == "", str(j))
+    app.stop()
+    # Umgebungs-Proxy (HTTP_PROXY) gilt standardmäßig; 'direct' ignoriert ihn
+    shutil.rmtree(data, ignore_errors=True)
+    env = {"HTTP_PROXY": "http://127.0.0.1:9200", "http_proxy": "http://127.0.0.1:9200"}
+    app = App(tmp, extra=["--update-api", api, "--update-repo", "Org/public"], env=env)
+    s, j = app.post("/api/update/check", token=None)
+    check("Umgebungs-Proxy wird standardmäßig verwendet", s == 200 and j["update_available"] is True, str(j.get("error")))
+    app.post("/api/update/settings", {"proxy": "direct"})
+    check("'direct' ignoriert den Umgebungs-Proxy", app.post("/api/update/check", token=None)[0] == 502)
+    app.stop()
+    shutil.rmtree(data, ignore_errors=True)
+    app = App(tmp, token=None)
+    app.stop()
+    proxy.terminate(); proxy_auth.terminate()
+
     # --- Sperre und nur-anzeigen --------------------------------------------------------
     app = App(tmp, extra=["--update-lock", "--update-notify-only"])
     j = app.get("/api/update")[1]
@@ -277,7 +334,7 @@ def run(tmp):
 
     # --- Automatische Installation --------------------------------------------------------
     shutil.rmtree(upd, ignore_errors=True)
-    (data / "settings.json").unlink()  # im Web-Interface gespeicherte Werte würden --update-auto überstimmen
+    (data / "settings.json").unlink(missing_ok=True)  # im Web-Interface gespeicherte Werte würden --update-auto überstimmen
     app = App(tmp, extra=["--update-auto", "--update-check-hours", "1", "--update-first-check-secs", "1"])
     end = time.time() + 15
     while time.time() < end and not (upd / "pending.deb").exists():

@@ -181,7 +181,7 @@ async fn route(app: Arc<App>, req: Request<Incoming>) -> anyhow::Result<Response
                 Ok(()) => json(&app.updater.view()),
                 Err(e) => {
                     let mut v = app.updater.view();
-                    v["error"] = json!(e.to_string());
+                    v["error"] = json!(crate::update::describe_error(&e));
                     json_status(502, &v)
                 }
             }
@@ -196,7 +196,7 @@ async fn route(app: Arc<App>, req: Request<Incoming>) -> anyhow::Result<Response
             }
             match app.updater.install().await {
                 Ok(msg) => json(&json!({"ok": true, "message": msg})),
-                Err(e) => json_status(400, &json!({"error": e.to_string()})),
+                Err(e) => json_status(400, &json!({"error": crate::update::describe_error(&e)})),
             }
         }
 
