@@ -37,7 +37,7 @@ base64 = "0.22"
 x509-parser = "0.18"
 p12-keystore = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 http-body = "1"
 libc = "0.2"
 regex = "1"
