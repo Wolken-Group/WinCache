@@ -266,10 +266,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'schtasks /Create fehlgeschlagen' }
           schtasks /Run /TN WinCacheUpdate
           if ($LASTEXITCODE -ne 0) { throw 'schtasks /Run fehlgeschlagen' }
+          # Fertig, sobald der Installer sein Protokoll abgeschlossen hat. Die Aufgabe selbst
+          # räumt das neu gestartete WinCache bereits weg, sie ist dann nicht mehr abfragbar.
           $done = $false
           for ($i = 0; $i -lt 90 -and -not $done; $i++) {
             Start-Sleep -Seconds 2
-            $done = (Test-Path "$dir\update.log") -and ((Get-ScheduledTask -TaskName WinCacheUpdate).State -ne 'Running')
+            $log = Get-Content "$dir\update.log" -Raw -ErrorAction SilentlyContinue
+            $done = [bool]($log -and $log.Contains('Log closed'))
           }
           if (-not $done) { throw 'Update-Aufgabe wurde nicht fertig' }
           Get-Content "$dir\update.log" -Tail 15
@@ -279,6 +282,11 @@ jobs:
             catch { Start-Sleep -Milliseconds 500 }
           }
           if (-not $ok) { throw 'WinCache lief nach dem Update nicht wieder an' }
+          $starts = @(Select-String -Path 'C:\ProgramData\WinCache\wincache.log' -Pattern 'startet\s*$').Count
+          Write-Host "WinCache-Starts im Protokoll: $starts"
+          if ($starts -lt 2) { throw 'WinCache wurde durch das Update nicht neu gestartet' }
+          Start-Sleep -Seconds 3
+          if (Get-ScheduledTask -TaskName WinCacheUpdate -ErrorAction SilentlyContinue) { throw 'Einmalige Update-Aufgabe wurde nicht aufgeraeumt' }
       - name: Deinstallieren
         if: always()
         shell: pwsh
