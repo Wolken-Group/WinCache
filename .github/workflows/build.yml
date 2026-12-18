@@ -141,6 +141,7 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw 'db-setup haette ohne Datenbank fehlschlagen muessen' }
           Write-Host "db-setup ohne Datenbank: Exitcode $LASTEXITCODE (erwartet)"
           if (Test-Path (Join-Path $dir 'database.json')) { throw 'database.json darf bei einem Fehler nicht entstehen' }
+          exit 0   # sonst gilt der erwartete Fehlercode von db-setup als Ergebnis des Schritts
       - name: Inno Setup bereitstellen
         shell: pwsh
         run: |
@@ -194,8 +195,9 @@ jobs:
           done
           systemctl is-active wincache
           systemctl is-enabled wincache wincache-update.path
-          test -f /var/lib/wincache/database.json
-          test "$(stat -c %a /var/lib/wincache/database.json)" = 600
+          # Das Datenverzeichnis ist nur für den Dienst lesbar: mit sudo prüfen
+          sudo test -f /var/lib/wincache/database.json
+          test "$(sudo stat -c %a /var/lib/wincache/database.json)" = 600
           curl -fsS http://127.0.0.1:8080/api/overview | jq -e '.db.ok == true'
           curl -fsS http://127.0.0.1:8080/api/session | jq -e '.setup_mode == true'
           curl -fsS http://127.0.0.1:8080/api/update | jq .
