@@ -365,6 +365,10 @@ fn io_message(path: &str, what: &str, e: &std::io::Error) -> anyhow::Error {
 /// Schlüssel gilt unter Unix: für „Andere“ zugängliche Dateien werden abgelehnt.
 fn read_pem_file(path: &str, what: &str, secret: bool) -> Result<(Vec<u8>, String, Vec<String>)> {
     use std::io::Read;
+    // Verzeichnisse lassen sich unter Windows nicht wie Dateien öffnen: zuerst die Art prüfen.
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        bail!("{what} „{path}“ ist keine Datei");
+    }
     let mut f = std::fs::File::open(path).map_err(|e| io_message(path, what, &e))?;
     let meta = f.metadata().map_err(|e| io_message(path, what, &e))?;
     if !meta.is_file() {
