@@ -108,6 +108,7 @@ Name: "{commonappdata}\{#AppName}"; Flags: uninsneveruninstall
 Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "install-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "uninstall-task.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "apply-update.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 ; Kopie für die Prüfung der Datenbank-Verbindung im Assistenten (wird nicht installiert)
@@ -163,14 +164,15 @@ begin
   Result := '';
 end;
 
-{ Datenverzeichnis nur für SYSTEM und Administratoren (enthält Schlüssel und Datenbank-Zugangsdaten) }
+{ Datenverzeichnis nur für SYSTEM, Administratoren und das Dienstkonto LOKALER DIENST (S-1-5-19; enthält Schlüssel und
+  Datenbank-Zugangsdaten). WinCache läuft nicht als SYSTEM. }
 procedure LockDataDir();
 var
   DataDir: String;
 begin
   DataDir := DataDirPath();
   ForceDirectories(DataDir);
-  RunHidden(ExpandConstant('{sys}\icacls.exe'), '"' + DataDir + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F');
+  RunHidden(ExpandConstant('{sys}\icacls.exe'), '"' + DataDir + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-19:(OI)(CI)M');
 end;
 
 { Richtet die Datenbank ein: prüft die Verbindung, legt das Schema an und speichert die Zugangsdaten verschlüsselt.

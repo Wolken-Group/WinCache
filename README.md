@@ -75,9 +75,14 @@ Liegt der Cache außerhalb von `/var/lib/wincache`, braucht der Dienst dort Schr
 - fragt auf einer eigenen Seite die **PostgreSQL-Datenbank** ab (Server, Port, Datenbank, Benutzer, Kennwort, TLS-Modus), prüft
   die Verbindung, legt das Schema an und speichert die Zugangsdaten verschlüsselt; die Datenbank selbst muss vorher existieren
   (`CREATE DATABASE wincache`),
-- legt `C:\ProgramData\WinCache` an (Zugangsdaten, Cache, Protokoll `wincache.log`) und beschränkt den Zugriff auf SYSTEM und Administratoren,
-- richtet die Aufgabe **WinCache** in der Aufgabenplanung ein (beim Systemstart, als `SYSTEM`, Neustart nach Fehlern und nach
-  einem im Web-Interface angeforderten Neustart durch einen kleinen Überwacher im Programm, keine Zeitbegrenzung),
+- legt `C:\ProgramData\WinCache` an (Zugangsdaten, Cache, Protokoll `wincache.log`) und beschränkt den Zugriff auf SYSTEM, Administratoren und das Dienstkonto (Lokaler Dienst),
+- richtet die Aufgabe **WinCache** in der Aufgabenplanung ein (beim Systemstart, **nicht als `SYSTEM`, sondern als `LOKALER DIENST`** ohne Administratorrechte; Neustart nach Fehlern und nach
+  einem im Web-Interface angeforderten Neustart durch einen kleinen Überwacher im Programm, keine Zeitbegrenzung)
+  und die Aufgabe **WinCacheUpdate** (als `SYSTEM`, ohne Auslöser, nur für Updates, siehe unten),
+- Ein eigener Cache-Pfad außerhalb von `C:\ProgramData\WinCache` braucht für `NT AUTHORITY\LOCAL SERVICE` das Recht „Ändern“
+  (`icacls <Pfad> /grant "*S-1-5-19:(OI)(CI)M"`). Die Ports 80 und 8080 darf auch dieses Konto öffnen,
+- Upgrade einer bisherigen Installation (lief als `SYSTEM`): der Installer setzt die Berechtigungen des Datenverzeichnisses
+  neu und registriert die Aufgaben mit dem neuen Konto; manuell ist nichts nötig,
 - öffnet auf Wunsch die Windows-Firewall für TCP 80 (Cache-Server) und TCP 8080 (Web-Interface) im Domänen- und Privatnetz.
 
 Stille Installation:
@@ -204,8 +209,11 @@ höheres API-Limit nötig (Leserecht auf *Contents* genügt).
    `wincache-update.path` startet daraufhin `/usr/lib/wincache/apply-update` (als root). Das Skript prüft, dass es ein Paket
    namens `wincache` ist, installiert es mit `dpkg -i` (Konfiguration bleibt) und startet den Dienst neu; das Ergebnis steht in
    `/var/lib/wincache-update/result.txt` und im Web-Interface, Details in `journalctl -u wincache-update`.
-   **Windows:** WinCache startet den Installer über eine einmalige Aufgabe `WinCacheUpdate` (als `SYSTEM`, damit er das
-   Beenden von WinCache überlebt) mit `/VERYSILENT`; Protokoll: `C:\ProgramData\WinCache\updates\update.log`.
+   **Windows:** WinCache legt den Installer als `updates\setup.exe` ab und startet die bei der Installation angelegte Aufgabe
+   `WinCacheUpdate` (als `SYSTEM`, ohne Auslöser; nur `LOKALER DIENST` und Administratoren dürfen sie starten). Sie führt
+   `apply-update.ps1` aus dem Installationsverzeichnis aus: Der Installer wird in ein nur für SYSTEM und Administratoren
+   zugängliches Verzeichnis verschoben und mit `/VERYSILENT` gestartet; Protokoll: `C:\ProgramData\WinCache\updates\update.log`.
+   Der laufende Dienst selbst hat keine erhöhten Rechte.
 5. Nach dem Neustart zeigt WinCache an, ob das Update übernommen wurde.
 
 **Zertifikatsprüfung:** Die Update-Abfrage prüft das Zertifikat von GitHub gegen den Zertifikatsspeicher des Rechners und gegen
@@ -229,7 +237,7 @@ sie beim Laden geprüft; bei Abweichung wird nichts abgelegt. Slices aus ältere
 
 ### Sicherheit
 
-- **Wer Administrator ist, kann Software als root bzw. `SYSTEM` installieren lassen** (Repository ändern, Update auslösen). Die
+- **Wer Administrator ist, kann Software als root bzw. `SYSTEM` installieren lassen** (nur der Update-Schritt läuft erhöht; der Dienst selbst läuft unter Linux als Benutzer `wincache`, unter Windows als `LOKALER DIENST`) (Repository ändern, Update auslösen). Die
   Rolle ist deshalb auf Domänen-Admins begrenzt, sofern man keine eigene Liste einträgt. Das Web-Interface sollte per Firewall nur
   Administratoren erreichbar sein und HTTPS nutzen; wer nur Zahlen sehen soll, wird Betrachter. Mit „nur benachrichtigen“ lässt sich die
   Installation ganz abschalten.
