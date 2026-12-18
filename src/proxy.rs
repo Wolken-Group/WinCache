@@ -74,21 +74,42 @@ pub fn text(code: u16, msg: &'static str, cache: Option<&'static str>) -> Respon
 #[derive(Default)]
 struct Inflight(Mutex<HashMap<String, Arc<AsyncMutex<()>>>>);
 
+/// Hält den Eintrag in der Single-Flight-Tabelle. Beim Freigeben (auch wenn die Anfrage abgebrochen wird, etwa weil
+/// der Client die Verbindung trennt) wird der Eintrag entfernt, sobald niemand mehr wartet.
+struct FlightGuard<'a> {
+    map: &'a Inflight,
+    key: String,
+    lock: Arc<AsyncMutex<()>>,
+}
+
 impl Inflight {
-    fn get(&self, k: &str) -> Arc<AsyncMutex<()>> {
-        self.0
+    fn get<'a>(&'a self, k: &str) -> FlightGuard<'a> {
+        let lock = self
+            .0
             .lock()
             .unwrap()
             .entry(k.to_string())
             .or_default()
-            .clone()
+            .clone();
+        FlightGuard {
+            map: self,
+            key: k.to_string(),
+            lock,
+        }
     }
 
-    fn release(&self, k: &str, lock: Arc<AsyncMutex<()>>) {
-        let mut m = self.0.lock().unwrap();
-        // Map + lokale Referenz = 2; mehr bedeutet, dass noch jemand wartet.
-        if Arc::strong_count(&lock) <= 2 {
-            m.remove(k);
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut m = self.map.0.lock().unwrap();
+        // Map + diese Referenz = 2; mehr bedeutet, dass noch jemand wartet.
+        if Arc::strong_count(&self.lock) <= 2 {
+            m.remove(&self.key);
         }
     }
 }
@@ -199,6 +220,12 @@ async fn verify_slice(store: &Store, key: &str, gen: &str, n: u64) -> io::Result
     })
     .await
     .map_err(io::Error::other)?
+}
+
+/// Fehler beim Schreiben/Lesen des Cache-Verzeichnisses (z. B. Platte voll) im Gegensatz zu Fehlern der Verbindung zum
+/// Ursprung (auch diese enthalten einen `io::Error` in der Fehlerkette).
+fn is_disk_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<io::Error>()) && !e.chain().any(|c| c.is::<reqwest::Error>())
 }
 
 fn parse_content_range(h: &HeaderMap) -> Option<(u64, u64, u64)> {
@@ -522,9 +549,9 @@ impl App {
         ua: Option<&str>,
     ) -> Result<Option<Arc<Meta>>> {
         let lk = format!("{key}/meta");
-        let lock = self.inflight.get(&lk);
-        let res = async {
-            let _g = lock.lock().await;
+        let flight = self.inflight.get(&lk);
+        async {
+            let _g = flight.lock.lock().await;
             if let Some(m) = self.store.load_meta(key).await {
                 if !self.is_expired(snap, &m) {
                     return Ok(Some(m));
@@ -536,9 +563,49 @@ impl App {
             }
             r
         }
-        .await;
-        self.inflight.release(&lk, lock);
-        res
+        .await
+    }
+
+    /// Bytes `a..=b` eines Objekts ohne Speichern vom Ursprung holen (Notbetrieb bei voller Platte).
+    async fn direct_slice(
+        &self,
+        snap: &Snapshot,
+        meta: &Meta,
+        pq: &str,
+        ua: Option<&str>,
+        a: u64,
+        b: u64,
+    ) -> Result<(
+        tokio::sync::OwnedSemaphorePermit,
+        impl Stream<Item = reqwest::Result<Bytes>>,
+    )> {
+        let permit = self.upstream_sem.clone().acquire_owned().await?;
+        let if_range = meta
+            .etag
+            .as_deref()
+            .filter(|t| !t.starts_with("W/"))
+            .or(meta.last_modified.as_deref());
+        let resp = self
+            .upstream_get(
+                snap,
+                &meta.host,
+                pq,
+                Some(format!("bytes={a}-{b}")),
+                ua,
+                if_range,
+            )
+            .await?;
+        let ok = match resp.status().as_u16() {
+            206 => matches!(parse_content_range(resp.headers()),
+                Some((cs, _, tot)) if cs == a && tot == meta.total),
+            200 => a == 0 && meta.total == b + 1 && resp.content_length() == Some(b + 1),
+            _ => false,
+        };
+        if !ok {
+            bail!("unerwartete Upstream-Antwort {}", resp.status());
+        }
+        self.metrics.upstream(&meta.host, b - a + 1);
+        Ok((permit, resp.bytes_stream()))
     }
 
     async fn ensure_slice(
@@ -551,9 +618,9 @@ impl App {
         n: u64,
     ) -> Result<()> {
         let lk = format!("{key}/{}/{n}", meta.gen);
-        let lock = self.inflight.get(&lk);
-        let res = async {
-            let _g = lock.lock().await;
+        let flight = self.inflight.get(&lk);
+        async {
+            let _g = flight.lock.lock().await;
             if self.store.slice_exists(key, &meta.gen, n).await {
                 return Ok(());
             }
@@ -593,9 +660,7 @@ impl App {
             self.write_slice(&meta.host, key, &meta.gen, n, meta.total, resp, expect)
                 .await
         }
-        .await;
-        self.inflight.release(&lk, lock);
-        res
+        .await
     }
 }
 
@@ -783,13 +848,20 @@ async fn serve(
         Some(m) if !app.is_expired(snap, &m) => (m, false),
         _ => match app
             .ensure_meta(snap, &key, &host, &path, &pq, ua.as_deref())
-            .await?
+            .await
         {
-            Some(m) => (m, true),
-            None => {
+            Ok(Some(m)) => (m, true),
+            Ok(None) => {
                 return passthrough(app, snap, &host, &pq, range.as_deref(), ua.as_deref(), head)
                     .await
             }
+            Err(e) if is_disk_error(&e) => {
+                // Platte voll oder nicht beschreibbar: Clients direkt vom Ursprung bedienen, statt Fehler zu liefern
+                tracing::warn!("Cache nicht beschreibbar, {host}{path} wird durchgereicht: {e:#}");
+                return passthrough(app, snap, &host, &pq, range.as_deref(), ua.as_deref(), head)
+                    .await;
+            }
+            Err(e) => return Err(e),
         },
     };
     app.store.touch(&key).await;
@@ -891,13 +963,42 @@ fn slice_stream(
             let mut f = match fs::File::open(&path).await {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    app.ensure_slice(&snap, &key, &meta, &pq, ua.as_deref(), n)
-                        .await
-                        .map_err(|e| {
+                    if let Err(e) = app.ensure_slice(&snap, &key, &meta, &pq, ua.as_deref(), n).await {
+                        if !is_disk_error(&e) {
                             tracing::warn!("Slice {n} von {}{}: {e:#}", meta.host, meta.path);
                             failed.store(true, Relaxed);
-                            io::Error::other(e.to_string())
-                        })?;
+                            Err(io::Error::other(e.to_string()))?;
+                        }
+                        // Platte voll oder nicht beschreibbar: den Abschnitt direkt vom Ursprung durchreichen
+                        tracing::warn!("Slice {n} von {}{} nicht speicherbar, direkt geliefert: {e:#}", meta.host, meta.path);
+                        let (s_start, s_end) = meta.slice_range(n);
+                        let (a, b) = (start.max(s_start), end.min(s_end));
+                        let (_permit, mut up) = app
+                            .direct_slice(&snap, &meta, &pq, ua.as_deref(), a, b)
+                            .await
+                            .map_err(|e| {
+                                failed.store(true, Relaxed);
+                                io::Error::other(e.to_string())
+                            })?;
+                        let mut got = 0u64;
+                        while let Some(chunk) = up.next().await {
+                            let chunk = chunk.map_err(|e| {
+                                failed.store(true, Relaxed);
+                                io::Error::other(e)
+                            })?;
+                            got += chunk.len() as u64;
+                            if got > b - a + 1 {
+                                failed.store(true, Relaxed);
+                                Err(io::Error::other("Upstream lieferte mehr Daten als angefordert"))?;
+                            }
+                            yield chunk;
+                        }
+                        if got != b - a + 1 {
+                            failed.store(true, Relaxed);
+                            Err(io::Error::other("Upstream-Antwort unvollständig"))?;
+                        }
+                        continue;
+                    }
                     fs::File::open(&path).await.inspect_err(|_| failed.store(true, Relaxed))?
                 }
                 Err(e) => {
@@ -1043,6 +1144,25 @@ mod tests {
         std::fs::write(&sp, b"hellp").unwrap();
         assert!(!verify_slice(&store, &key, "g", 0).await.unwrap());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn inflight_entry_is_removed_when_request_is_cancelled() {
+        let f = Arc::new(Inflight::default());
+        // Abgebrochene Anfrage: Future wird mitten im Warten verworfen
+        let g = f.get("k");
+        let held = g.lock.clone().lock_owned().await;
+        let f2 = f.clone();
+        let waiter = tokio::spawn(async move {
+            let g2 = f2.get("k");
+            let _x = g2.lock.lock().await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waiter.abort();
+        let _ = waiter.await;
+        drop(held);
+        drop(g);
+        assert_eq!(f.len(), 0);
     }
 
     #[test]
