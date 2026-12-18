@@ -11,8 +11,12 @@ esac
 
 case "$1" in
 purge)
-    # Cache, Einstellungen, Admin-Token und Update-Ergebnisse entfernen
+    # Cache, Zugangsdaten, Update-Ergebnisse und die lokale Datenbank (Einstellungen, Statistik, Protokolle) entfernen
     rm -rf /var/lib/wincache /var/lib/wincache-update
+    if command -v runuser >/dev/null 2>&1 && runuser -u postgres -- psql -X -qtA -c "SELECT 1" >/dev/null 2>&1; then
+        runuser -u postgres -- psql -X -q -c "DROP DATABASE IF EXISTS wincache" >/dev/null 2>&1 || true
+        runuser -u postgres -- psql -X -q -c "DROP ROLE IF EXISTS wincache" >/dev/null 2>&1 || true
+    fi
     if getent passwd wincache >/dev/null 2>&1; then
         deluser --system wincache >/dev/null 2>&1 || true
     fi

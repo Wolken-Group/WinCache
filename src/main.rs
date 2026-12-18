@@ -1,151 +1,288 @@
 mod admin;
+mod applog;
+mod auth;
 mod certdiag;
 mod config;
+mod crypto;
+mod db;
 mod evict;
+mod metrics;
 mod proxy;
+mod server;
+mod settings;
 mod setup;
-mod stats;
+mod statsq;
 mod store;
+mod tls;
 mod update;
 
-use anyhow::Context;
-use config::{Config, VERSION};
-use hyper::{server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use anyhow::{bail, Context, Result};
+use clap::Parser;
+use config::{Boot, Cli, Command, VERSION};
 use proxy::App;
-use std::{sync::Arc, time::Duration};
-use tokio::net::TcpListener;
+use std::{process::ExitCode, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 
-async fn accept_loop(app: Arc<App>, listener: TcpListener) {
+/// Beendigungscode bei einem im Web-Interface angeforderten Neustart: systemd (Restart=always) bzw. die
+/// Aufgabenplanung (bei Fehler neu starten) starten das Programm danach erneut.
+const EXIT_RESTART: u8 = 75;
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(512)
+        .thread_name("wincache")
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Fehler: Laufzeit konnte nicht gestartet werden: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let data_dir = cli.data_dir.clone();
+    match rt.block_on(run(cli)) {
+        Ok(code) => {
+            // Hängende Hintergrundaufgaben (z. B. blockierende Dateizugriffe) nicht abwarten
+            rt.shutdown_timeout(Duration::from_secs(3));
+            code
+        }
+        Err(e) => {
+            eprintln!("Fehler: {e:#}");
+            // Unter Windows läuft WinCache ohne Konsole (Aufgabenplanung): Startfehler zusätzlich in eine Datei schreiben.
+            if std::fs::create_dir_all(&data_dir).is_ok() {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(data_dir.join("startup-error.log"))
+                {
+                    let _ = writeln!(
+                        f,
+                        "{} Fehler beim Start (Version {VERSION}): {e:#}",
+                        metrics::now_secs()
+                    );
+                }
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Mehr gleichzeitig offene Verbindungen erlauben (Standard unter Linux oft nur 1024 Dateien).
+#[cfg(unix)]
+fn raise_file_limit() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
+            return;
+        }
+        let want = lim.rlim_max.min(65_536);
+        if lim.rlim_cur < want {
+            lim.rlim_cur = want;
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_file_limit() {}
+
+/// Datenbank erreichbar machen: mehrfach versuchen, weil PostgreSQL beim Systemstart oft später bereit ist.
+async fn connect_with_retry(
+    target: &db::DbTarget,
+    max_wait: Duration,
+) -> Result<tokio_postgres::Client> {
+    let start = std::time::Instant::now();
+    let mut warned = false;
     loop {
-        match listener.accept().await {
-            Ok((stream, peer)) => {
-                let _ = stream.set_nodelay(true);
-                let app = app.clone();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req| proxy::handle(app.clone(), peer, req));
-                    if let Err(e) = http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await
-                    {
-                        tracing::debug!("{peer}: Verbindung beendet: {e}");
-                    }
-                });
-            }
+        match db::connect_once(target).await {
+            Ok(c) => return Ok(c),
             Err(e) => {
-                tracing::warn!("accept: {e}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                if start.elapsed() >= max_wait {
+                    return Err(e.context(format!("Datenbank {}", target.describe())));
+                }
+                if !warned {
+                    tracing::warn!("Datenbank noch nicht erreichbar, versuche es weiter: {e:#}");
+                    warned = true;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
         }
     }
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(e) = run().await {
-        eprintln!("Fehler: {e:#}");
-        // Unter Windows läuft WinCache ohne Konsole (Aufgabenplanung): Startfehler zusätzlich in eine Datei schreiben.
-        let dir = config::default_data_dir();
-        if std::fs::create_dir_all(&dir).is_ok() {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("startup-error.log"))
-            {
-                let _ = writeln!(
-                    f,
-                    "{} Fehler beim Start (Version {VERSION}): {e:#}",
-                    stats::now_secs()
-                );
-            }
-        }
-        std::process::exit(1);
-    }
+/// Erste Zeile einer Kennwortdatei (ohne Byte-Order-Mark und Zeilenende).
+fn first_line(raw: &str) -> String {
+    raw.trim_start_matches('\u{feff}')
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
-async fn run() -> anyhow::Result<()> {
-    let (mut cfg, config_file) = Config::load().context("Konfiguration fehlerhaft")?;
-    std::fs::create_dir_all(&cfg.data_dir).with_context(|| {
+async fn db_setup(cli: &Cli, a: &config::DbSetup, vault: &crypto::Vault) -> Result<ExitCode> {
+    let mut a = a.clone();
+    if let Some(f) = &a.password_file {
+        let raw = std::fs::read_to_string(f)
+            .map_err(|e| anyhow::anyhow!("Kennwortdatei {} nicht lesbar: {e}", f.display()))?;
+        a.password = first_line(&raw);
+    }
+    let a = &a;
+    // Erst die Verbindung prüfen (mit den neuen Angaben, ohne etwas zu speichern), dann speichern.
+    let tmp = std::env::temp_dir().join(format!("wincache-dbsetup-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let res = async {
+        db::save_db_file(
+            &tmp,
+            vault,
+            &a.host,
+            a.port,
+            &a.database,
+            &a.user,
+            &a.password,
+            &a.sslmode,
+        )?;
+        let target = db::load_target(&tmp, vault, None)?;
+        let mut c = db::connect_once(&target).await?;
+        let (num, ver) = db::server_version(&c).await?;
+        if num < 140000 {
+            bail!("PostgreSQL 14 oder neuer wird benötigt (gefunden: {ver})");
+        }
+        db::migrate(&mut c).await?;
+        Ok::<_, anyhow::Error>((target.describe(), ver))
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (desc, ver) = res?;
+    db::save_db_file(
+        &cli.data_dir,
+        vault,
+        &a.host,
+        a.port,
+        &a.database,
+        &a.user,
+        &a.password,
+        &a.sslmode,
+    )?;
+    println!("Datenbank eingerichtet: {desc}");
+    println!("{ver}");
+    println!(
+        "Zugangsdaten gespeichert in {}",
+        db::db_file_path(&cli.data_dir).display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run(cli: Cli) -> Result<ExitCode> {
+    std::fs::create_dir_all(&cli.data_dir).with_context(|| {
         format!(
             "Datenverzeichnis {} nicht beschreibbar",
-            cfg.data_dir.display()
+            cli.data_dir.display()
         )
     })?;
-    setup::init_logging(cfg.log_file.as_deref())?;
+    let log_rx = setup::init_logging(&cli.data_dir)?;
+    db::install_crypto_provider();
+    raise_file_limit();
+    let vault = Arc::new(crypto::Vault::open(&cli.data_dir)?);
+
+    if let Some(Command::DbSetup(a)) = &cli.command {
+        return db_setup(&cli, a, &vault).await;
+    }
 
     tracing::info!("WinCache {VERSION} startet");
-    match &config_file {
-        Some(p) => tracing::info!("Konfiguration: {}", p.display()),
-        None => {
-            tracing::info!("Keine Konfigurationsdatei – es gelten Standardwerte und Kommandozeile")
-        }
+    let boot = Boot::from_cli(&cli);
+    let target = db::load_target(&cli.data_dir, &vault, cli.database_url.as_deref())?;
+    tracing::info!("Datenbank: {}", target.describe());
+    let mut c = connect_with_retry(&target, Duration::from_secs(120)).await?;
+    let (ver_num, ver_text) = db::server_version(&c).await?;
+    if ver_num < 140000 {
+        bail!("PostgreSQL 14 oder neuer wird benötigt (gefunden: {ver_text})");
+    }
+    db::migrate(&mut c).await?;
+    drop(c);
+    let pool = db::make_pool(&target, 16)?;
+
+    if cli.reset_login {
+        let n = settings::Hub::reset_login(&pool).await?;
+        println!("{n} Anmeldeeinstellung(en) gelöscht. Nach dem Start gilt der Einrichtungsmodus: das Web-Interface ist nur auf dem Server selbst (http://localhost:<Port>) erreichbar, bis die Anmeldung neu eingerichtet ist.");
+        return Ok(ExitCode::SUCCESS);
     }
 
-    // Admin-Token: ausdrücklich gesetzt, sonst aus <data-dir>/admin-token (wird beim ersten Start erzeugt).
-    if !cfg.no_admin && !cfg.admin_token.as_deref().is_some_and(|t| !t.is_empty()) {
-        let path = cfg.data_dir.join("admin-token");
-        match setup::load_or_create_token(&path) {
-            Ok(t) => {
-                tracing::info!(
-                    "Admin-Token für das Web-Interface steht in {}",
-                    path.display()
-                );
-                cfg.admin_token = Some(t);
+    let hub = settings::Hub::load(pool.clone(), vault.clone()).await?;
+    let (metrics, events) = metrics::Metrics::new();
+    let shutdown = CancellationToken::new();
+    let app = App::new(
+        boot,
+        hub.clone(),
+        pool.clone(),
+        metrics.clone(),
+        shutdown.clone(),
+        target.describe(),
+        ver_text,
+    )?;
+    if !app.boot.admins.is_empty() {
+        tracing::warn!(
+            "Notfall-Option --admins aktiv: {} gelten in diesem Lauf als Administratoren",
+            app.boot.admins.join(", ")
+        );
+    }
+    if app.boot.no_https {
+        tracing::warn!("Notfall-Option --no-https aktiv: kein HTTPS in diesem Lauf");
+    }
+    if let Err(e) = app.tls.load(&hub, &pool).await {
+        tracing::warn!("Gespeichertes Zertifikat nicht verwendbar: {e:#}");
+    }
+    {
+        let snap = hub.get();
+        tracing::info!(
+            "Cache: {} (max. {} MiB), Slices: {} KiB, Anmeldung: {}",
+            app.cache_dir.display(),
+            snap.s.max_size_mb,
+            snap.s.slice_bytes() / 1024,
+            if snap.s.login_configured() {
+                "Active Directory"
+            } else {
+                "noch nicht eingerichtet (Einrichtungsmodus, nur lokaler Zugriff)"
             }
-            Err(e) => {
-                tracing::warn!(
-                    "Admin-Token nicht verfügbar ({e:#}) – Web-Interface ist schreibgeschützt"
-                );
-                cfg.admin_token = None;
-            }
-        }
+        );
     }
 
-    let cache_dir = cfg.cache_path();
-    std::fs::create_dir_all(cache_dir.join("objects")).with_context(|| {
-        format!(
-            "Cache-Verzeichnis {} nicht beschreibbar",
-            cache_dir.display()
-        )
-    })?;
-    let app = App::new(cfg)?;
-
-    let listener = TcpListener::bind(app.cfg.listen)
-        .await
-        .with_context(|| format!("Port {} konnte nicht geöffnet werden", app.cfg.listen))?;
-    tracing::info!(
-        "Cache-Server auf {} | Cache: {} (max. {} MiB) | Slices: {} KiB",
-        app.cfg.listen,
-        cache_dir.display(),
-        app.cfg.max_size_mb,
-        app.cfg.slice_bytes() / 1024
-    );
-
+    let log_task = tokio::spawn(applog::run_log_writer(log_rx, pool.clone()));
+    let agg_task = tokio::spawn(metrics::run_aggregator(
+        metrics.clone(),
+        events,
+        hub.clone(),
+        pool.clone(),
+        shutdown.clone(),
+    ));
+    tokio::spawn(metrics::run_maintenance(hub.clone(), pool.clone()));
     tokio::spawn(evict::run_sweeper(app.clone()));
-    tokio::spawn(evict::run_sampler(app.clone()));
-
     app.updater.on_start().await;
     tokio::spawn(app.updater.clone().run_scheduler());
-
-    if !app.cfg.no_admin {
-        let l = TcpListener::bind(app.cfg.admin_listen)
-            .await
-            .with_context(|| {
-                format!(
-                    "Admin-Port {} konnte nicht geöffnet werden",
-                    app.cfg.admin_listen
-                )
-            })?;
-        tracing::info!("Web-Interface auf http://{}/", app.cfg.admin_listen);
-        tokio::spawn(admin::serve(app.clone(), l));
-    }
+    tokio::spawn(server::supervise(app.clone()));
 
     tokio::select! {
-        _ = accept_loop(app.clone(), listener) => {}
         _ = shutdown_signal() => tracing::info!("Beende …"),
+        _ = shutdown.cancelled() => tracing::info!("Beende (Neustart angefordert: {}) …", app.restart_requested.load(std::sync::atomic::Ordering::Relaxed)),
     }
-    Ok(())
+    shutdown.cancel();
+    let restart = app
+        .restart_requested
+        .load(std::sync::atomic::Ordering::Relaxed);
+    // Statistik der letzten Sekunden noch in die Datenbank schreiben
+    let _ = tokio::time::timeout(Duration::from_secs(10), agg_task).await;
+    drop(app);
+    let _ = tokio::time::timeout(Duration::from_secs(3), log_task).await;
+    Ok(if restart {
+        ExitCode::from(EXIT_RESTART)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 /// Strg+C bzw. unter Unix auch SIGTERM (systemd stop).
@@ -162,4 +299,17 @@ async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_line;
+
+    #[test]
+    fn kennwortdatei_erste_zeile() {
+        assert_eq!(first_line("geheim"), "geheim");
+        assert_eq!(first_line("geheim\r\nzweite"), "geheim");
+        assert_eq!(first_line("\u{feff}ge heim \n"), "ge heim ");
+        assert_eq!(first_line(""), "");
+    }
 }

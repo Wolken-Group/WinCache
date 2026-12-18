@@ -1,7 +1,11 @@
 use crate::{
-    config::{Config, VERSION},
-    stats::{now_millis, now_secs, LogEntry, Stats},
-    store::{Meta, Store},
+    auth::Auth,
+    config::{Boot, VERSION},
+    db::Db,
+    metrics::{now_millis, now_secs, GuardedBody, Kind, Metrics, Recorder},
+    settings::{Hub, Snapshot},
+    store::{Meta, ObjInfo, Store},
+    tls::TlsState,
     update::Updater,
 };
 use anyhow::{bail, Context, Result};
@@ -17,18 +21,19 @@ use std::{
     convert::Infallible,
     io::{self, SeekFrom},
     net::SocketAddr,
+    path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, Semaphore},
 };
-use tokio_util::io::ReaderStream;
+use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
 pub type Body = UnsyncBoxBody<Bytes, io::Error>;
 
@@ -105,12 +110,38 @@ impl Drop for Active<'_> {
 // ---------------------------------------------------------------------------
 
 pub struct App {
-    pub cfg: Config,
+    pub boot: Boot,
+    pub hub: Arc<Hub>,
+    pub db: Db,
     pub store: Store,
-    pub stats: Stats,
+    pub metrics: Arc<Metrics>,
     pub updater: Arc<Updater>,
+    pub auth: Arc<Auth>,
+    pub tls: Arc<TlsState>,
+    pub shutdown: CancellationToken,
+    pub restart_requested: AtomicBool,
+    pub listeners: crate::server::Status,
+    pub db_description: String,
+    pub db_version: String,
+    /// Cache-Verzeichnis, mit dem der Prozess gestartet wurde (Änderung der Einstellung wirkt erst nach einem Neustart)
+    pub cache_dir: PathBuf,
+    pub started_cache_dir_setting: String,
+    pub conn_sem: Arc<Semaphore>,
+    conn_limit: AtomicU32,
     client: reqwest::Client,
     inflight: Inflight,
+    upstream_sem: Arc<Semaphore>,
+    upstream_limit: AtomicU32,
+    objects: Mutex<Option<(Instant, Arc<Vec<ObjInfo>>)>>,
+}
+
+fn resize(sem: &Semaphore, cur: &AtomicU32, new: u32) {
+    let old = cur.swap(new, Relaxed);
+    if new > old {
+        sem.add_permits((new - old) as usize);
+    } else if new < old {
+        sem.forget_permits((old - new) as usize);
+    }
 }
 
 fn parse_content_range(h: &HeaderMap) -> Option<(u64, u64, u64)> {
@@ -130,49 +161,119 @@ fn header_string(h: &HeaderMap, name: header::HeaderName) -> Option<String> {
 }
 
 impl App {
-    pub fn new(cfg: Config) -> Result<Arc<Self>> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        boot: Boot,
+        hub: Arc<Hub>,
+        db: Db,
+        metrics: Arc<Metrics>,
+        shutdown: CancellationToken,
+        db_description: String,
+        db_version: String,
+    ) -> Result<Arc<Self>> {
+        let snap = hub.get();
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(60))
+            .tcp_nodelay(true)
             .build()
             .context("HTTP-Client konnte nicht erstellt werden")?;
-        let updater = Arc::new(Updater::new(&cfg)?);
+        let cache_dir = if snap.s.cache_dir.is_empty() {
+            boot.data_dir.join("cache")
+        } else {
+            PathBuf::from(&snap.s.cache_dir)
+        };
+        std::fs::create_dir_all(cache_dir.join("objects")).with_context(|| {
+            format!(
+                "Cache-Verzeichnis {} nicht beschreibbar",
+                cache_dir.display()
+            )
+        })?;
+        let updater = Arc::new(Updater::new(hub.clone(), boot.data_dir.clone())?);
         Ok(Arc::new(Self {
-            store: Store::new(cfg.cache_path()),
-            cfg,
-            stats: Stats::new(),
+            store: Store::new(cache_dir.clone()),
+            cache_dir,
+            started_cache_dir_setting: snap.s.cache_dir.clone(),
+            conn_sem: Arc::new(Semaphore::new(snap.s.max_connections as usize)),
+            conn_limit: AtomicU32::new(snap.s.max_connections),
+            upstream_sem: Arc::new(Semaphore::new(snap.s.upstream_concurrency as usize)),
+            upstream_limit: AtomicU32::new(snap.s.upstream_concurrency),
+            boot,
+            hub,
+            db,
+            metrics,
             updater,
+            auth: Auth::new(),
+            tls: TlsState::new(),
+            shutdown,
+            restart_requested: AtomicBool::new(false),
+            listeners: Default::default(),
+            db_description,
+            db_version,
             client,
             inflight: Inflight::default(),
+            objects: Mutex::new(None),
         }))
+    }
+
+    /// Grenzen für gleichzeitige Verbindungen und Upstream-Anfragen an geänderte Einstellungen anpassen.
+    pub fn apply_limits(&self, s: &Snapshot) {
+        resize(&self.conn_sem, &self.conn_limit, s.s.max_connections);
+        resize(
+            &self.upstream_sem,
+            &self.upstream_limit,
+            s.s.upstream_concurrency,
+        );
     }
 
     /// Cache-Nutzung neu ermitteln (blockierend, in spawn_blocking aufrufen).
     pub fn refresh_usage(&self) {
         let objs = self.store.scan();
-        self.stats
+        self.metrics
             .cache_bytes
             .store(objs.iter().map(|o| o.disk_bytes).sum(), Relaxed);
-        self.stats.cache_objects.store(
+        self.metrics.cache_objects.store(
             objs.iter().filter(|o| o.gen.is_some()).count() as u64,
             Relaxed,
         );
+        *self.objects.lock().unwrap() = Some((Instant::now(), Arc::new(objs)));
     }
 
-    fn is_expired(&self, m: &Meta) -> bool {
-        now_secs().saturating_sub(m.fetched_at) > self.cfg.max_age_days * 86_400
+    /// Inhalt des Caches (Abtasten der Platte); höchstens `max_age` alt.
+    pub async fn objects(self: &Arc<Self>, max_age: Duration) -> Arc<Vec<ObjInfo>> {
+        if let Some((t, v)) = &*self.objects.lock().unwrap() {
+            if t.elapsed() < max_age {
+                return v.clone();
+            }
+        }
+        let a = self.clone();
+        let _ = tokio::task::spawn_blocking(move || a.refresh_usage()).await;
+        self.objects
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    fn is_expired(&self, snap: &Snapshot, m: &Meta) -> bool {
+        now_secs().saturating_sub(m.fetched_at) > snap.s.max_age_days * 86_400
     }
 
     fn upstream_request(
         &self,
+        snap: &Snapshot,
         method: reqwest::Method,
         host: &str,
         pq: &str,
         ua: Option<&str>,
     ) -> reqwest::RequestBuilder {
-        let url = match &self.cfg.upstream_base {
+        let url = match &self.boot.upstream_base {
             Some(b) => format!("{}{}", b.trim_end_matches('/'), pq),
-            None => format!("{}://{}{}", self.cfg.upstream_scheme, host, pq),
+            None => format!("{}://{}{}", snap.s.upstream_scheme, host, pq),
         };
         let mut rb = self
             .client
@@ -182,7 +283,7 @@ impl App {
                 ua.unwrap_or(&format!("wincache/{VERSION}")),
             )
             .header(reqwest::header::ACCEPT_ENCODING, "identity");
-        if self.cfg.upstream_base.is_some() {
+        if self.boot.upstream_base.is_some() {
             rb = rb.header(reqwest::header::HOST, host);
         }
         rb
@@ -190,13 +291,14 @@ impl App {
 
     async fn upstream_get(
         &self,
+        snap: &Snapshot,
         host: &str,
         pq: &str,
         range: Option<String>,
         ua: Option<&str>,
         if_range: Option<&str>,
     ) -> Result<reqwest::Response> {
-        let mut rb = self.upstream_request(reqwest::Method::GET, host, pq, ua);
+        let mut rb = self.upstream_request(snap, reqwest::Method::GET, host, pq, ua);
         if let Some(r) = range {
             rb = rb.header(reqwest::header::RANGE, r);
         }
@@ -209,6 +311,7 @@ impl App {
     /// Antwort des Ursprungsservers in eine Slice-Datei schreiben (atomar per Umbenennen).
     async fn write_slice(
         &self,
+        host: &str,
         key: &str,
         gen: &str,
         n: u64,
@@ -240,11 +343,13 @@ impl App {
         drop(w);
         if let Err(e) = result {
             let _ = fs::remove_file(&part).await;
+            // Bereits übertragene Bytes zählen trotzdem als Upstream-Verkehr
+            self.metrics.upstream(host, got);
             return Err(e);
         }
         fs::rename(&part, &path).await?;
-        self.stats.bytes_fetched.fetch_add(got, Relaxed);
-        self.stats.cache_bytes.fetch_add(got, Relaxed);
+        self.metrics.upstream(host, got);
+        self.metrics.cache_bytes.fetch_add(got, Relaxed);
         Ok(())
     }
 
@@ -252,16 +357,25 @@ impl App {
     /// `Ok(None)` heißt: nicht cachebar (z. B. Server ignoriert Range) -> durchreichen.
     async fn probe(
         &self,
+        snap: &Snapshot,
         key: &str,
         host: &str,
         path: &str,
         pq: &str,
         ua: Option<&str>,
-    ) -> Result<Option<Meta>> {
-        let _active = Active::new(&self.stats.active_fetches);
-        let slice = self.cfg.slice_bytes();
+    ) -> Result<Option<Arc<Meta>>> {
+        let _permit = self.upstream_sem.acquire().await?;
+        let _active = Active::new(&self.metrics.active_fetches);
+        let slice = snap.s.slice_bytes();
         let resp = self
-            .upstream_get(host, pq, Some(format!("bytes=0-{}", slice - 1)), ua, None)
+            .upstream_get(
+                snap,
+                host,
+                pq,
+                Some(format!("bytes=0-{}", slice - 1)),
+                ua,
+                None,
+            )
             .await?;
         let h = resp.headers().clone();
         let total = match resp.status().as_u16() {
@@ -290,34 +404,35 @@ impl App {
             last_modified: header_string(&h, header::LAST_MODIFIED),
         };
         let is_new = self.store.load_meta(key).await.is_none();
-        self.write_slice(key, &meta.gen, 0, resp, total.min(slice))
+        self.write_slice(host, key, &meta.gen, 0, resp, total.min(slice))
             .await?;
         self.store.save_meta(key, &meta).await?;
         if is_new {
             // Näherungswert; der nächste Aufräumlauf ermittelt die exakte Zahl
-            self.stats.cache_objects.fetch_add(1, Relaxed);
+            self.metrics.cache_objects.fetch_add(1, Relaxed);
         }
-        Ok(Some(meta))
+        Ok(Some(Arc::new(meta)))
     }
 
     async fn ensure_meta(
         &self,
+        snap: &Snapshot,
         key: &str,
         host: &str,
         path: &str,
         pq: &str,
         ua: Option<&str>,
-    ) -> Result<Option<Meta>> {
+    ) -> Result<Option<Arc<Meta>>> {
         let lk = format!("{key}/meta");
         let lock = self.inflight.get(&lk);
         let res = async {
             let _g = lock.lock().await;
             if let Some(m) = self.store.load_meta(key).await {
-                if !self.is_expired(&m) {
+                if !self.is_expired(snap, &m) {
                     return Ok(Some(m));
                 }
             }
-            let r = self.probe(key, host, path, pq, ua).await;
+            let r = self.probe(snap, key, host, path, pq, ua).await;
             if matches!(r, Ok(None)) {
                 self.store.invalidate(key).await;
             }
@@ -330,15 +445,13 @@ impl App {
 
     async fn ensure_slice(
         &self,
+        snap: &Snapshot,
         key: &str,
         meta: &Meta,
         pq: &str,
         ua: Option<&str>,
         n: u64,
     ) -> Result<()> {
-        if self.store.slice_exists(key, &meta.gen, n).await {
-            return Ok(());
-        }
         let lk = format!("{key}/{}/{n}", meta.gen);
         let lock = self.inflight.get(&lk);
         let res = async {
@@ -346,7 +459,8 @@ impl App {
             if self.store.slice_exists(key, &meta.gen, n).await {
                 return Ok(());
             }
-            let _active = Active::new(&self.stats.active_fetches);
+            let _permit = self.upstream_sem.acquire().await?;
+            let _active = Active::new(&self.metrics.active_fetches);
             let (s, e) = meta.slice_range(n);
             let expect = e - s + 1;
             let if_range = meta
@@ -355,7 +469,14 @@ impl App {
                 .filter(|t| !t.starts_with("W/"))
                 .or(meta.last_modified.as_deref());
             let resp = self
-                .upstream_get(&meta.host, pq, Some(format!("bytes={s}-{e}")), ua, if_range)
+                .upstream_get(
+                    snap,
+                    &meta.host,
+                    pq,
+                    Some(format!("bytes={s}-{e}")),
+                    ua,
+                    if_range,
+                )
                 .await?;
             let st = resp.status().as_u16();
             let ok = match st {
@@ -371,7 +492,8 @@ impl App {
                 }
                 bail!("unerwartete Upstream-Antwort {st} für Slice {n}");
             }
-            self.write_slice(key, &meta.gen, n, resp, expect).await
+            self.write_slice(&meta.host, key, &meta.gen, n, resp, expect)
+                .await
         }
         .await;
         self.inflight.release(&lk, lock);
@@ -452,66 +574,70 @@ fn valid_host(h: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
+/// Was während der Bearbeitung einer Anfrage für die Auswertung anfällt
+#[derive(Default)]
+struct Ctx {
+    host: String,
+    object: Option<(String, u64)>,
+    failed: Arc<AtomicBool>,
+}
+
 pub async fn handle(
     app: Arc<App>,
     peer: SocketAddr,
     req: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
+    let start = Instant::now();
+    let ts = SystemTime::now();
     let method = req.method().to_string();
     let path = req.uri().path().to_string();
     let range = header_string(req.headers(), header::RANGE);
-    let mut host = String::new();
+    let mut ctx = Ctx::default();
 
-    app.stats.requests.fetch_add(1, Relaxed);
-    let resp = match serve(&app, req, &mut host).await {
+    let snap = app.hub.get();
+    let resp = match serve(&app, &snap, req, &mut ctx).await {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!("{peer} {path}: {e:#}");
+            tracing::warn!("{} {path}: {e:#}", peer.ip());
             text(502, "Bad Gateway", Some("ERROR"))
         }
     };
+    if path == "/healthz" {
+        return Ok(resp);
+    }
 
-    let cache = resp
+    let kind = resp
         .headers()
         .get("x-cache")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("-")
-        .to_string();
-    match cache.as_str() {
-        "BYPASS" => app.stats.bypass.fetch_add(1, Relaxed),
-        "DENIED" => app.stats.denied.fetch_add(1, Relaxed),
-        "ERROR" => app.stats.errors.fetch_add(1, Relaxed),
-        _ => 0,
+        .map(Kind::from_header)
+        .unwrap_or(Kind::Other);
+    let (parts, body) = resp.into_parts();
+    let rec = Recorder {
+        metrics: app.metrics.clone(),
+        start,
+        ts,
+        client: peer.ip(),
+        method,
+        host: ctx.host,
+        path,
+        range,
+        status: parts.status.as_u16(),
+        kind,
+        object: ctx.object,
+        failed: ctx.failed,
     };
-    if path != "/healthz" {
-        let bytes = if method == "HEAD" {
-            0
-        } else {
-            resp.headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0)
-        };
-        app.stats.push_log(LogEntry {
-            t: now_millis(),
-            client: peer.ip().to_string(),
-            method,
-            host,
-            path,
-            range,
-            status: resp.status().as_u16(),
-            cache,
-            bytes,
-        });
-    }
-    Ok(resp)
+    Ok(Response::from_parts(
+        parts,
+        GuardedBody::new(body, rec).boxed_unsync(),
+    ))
 }
 
 async fn serve(
     app: &Arc<App>,
+    snap: &Arc<Snapshot>,
     req: Request<Incoming>,
-    log_host: &mut String,
+    ctx: &mut Ctx,
 ) -> Result<Response<Body>> {
     let head = req.method() == Method::HEAD;
     if req.method() != Method::GET && !head {
@@ -536,8 +662,8 @@ async fn serve(
             Some("DENIED"),
         ));
     };
-    *log_host = host.clone();
-    if !app.cfg.is_allowed(&host) {
+    ctx.host = host.clone();
+    if !snap.is_allowed(&host) {
         return Ok(text(403, "Host nicht erlaubt", Some("DENIED")));
     }
 
@@ -549,24 +675,28 @@ async fn serve(
     let range = header_string(req.headers(), header::RANGE);
     let ua = header_string(req.headers(), header::USER_AGENT);
 
-    if app.cfg.is_bypass(&host) {
-        return passthrough(app, &host, &pq, range.as_deref(), ua.as_deref(), head).await;
+    if snap.is_bypass(&host) {
+        return passthrough(app, snap, &host, &pq, range.as_deref(), ua.as_deref(), head).await;
     }
 
     let key = Store::key(&host, &path);
-    let meta = match app.store.load_meta(&key).await {
-        Some(m) if !app.is_expired(&m) => m,
+    // `fresh`: Das Objekt wurde gerade erst vom Ursprung geholt (dabei landet schon der erste Abschnitt
+    // auf der Platte) – das zählt nicht als Treffer.
+    let (meta, fresh) = match app.store.load_meta(&key).await {
+        Some(m) if !app.is_expired(snap, &m) => (m, false),
         _ => match app
-            .ensure_meta(&key, &host, &path, &pq, ua.as_deref())
+            .ensure_meta(snap, &key, &host, &path, &pq, ua.as_deref())
             .await?
         {
-            Some(m) => m,
+            Some(m) => (m, true),
             None => {
-                return passthrough(app, &host, &pq, range.as_deref(), ua.as_deref(), head).await
+                return passthrough(app, snap, &host, &pq, range.as_deref(), ua.as_deref(), head)
+                    .await
             }
         },
     };
     app.store.touch(&key).await;
+    ctx.object = Some((key.clone(), meta.total));
 
     let (status, start, end) = match parse_range(range.as_deref(), meta.total) {
         RangeSpec::Full => (200u16, 0, meta.total - 1),
@@ -580,21 +710,15 @@ async fn serve(
         }
     };
 
-    // Treffer = die ersten (höchstens 32) benötigten Slices liegen schon auf der Platte.
+    // Treffer = die ersten (höchstens 32) benötigten Slices liegen schon auf der Platte
+    // (ein einziger Aufruf für alle, statt eines je Slice).
     let first = start / meta.slice;
     let last = end / meta.slice;
-    let mut hit = true;
-    for n in first..=last.min(first + 31) {
-        if !app.store.slice_exists(&key, &meta.gen, n).await {
-            hit = false;
-            break;
-        }
-    }
-    if hit {
-        app.stats.hits.fetch_add(1, Relaxed);
-    } else {
-        app.stats.misses.fetch_add(1, Relaxed);
-    }
+    let hit = !fresh
+        && app
+            .store
+            .slices_present(&key, &meta.gen, first, last.min(first + 31))
+            .await;
 
     let mut b = Response::builder()
         .status(status)
@@ -623,38 +747,60 @@ async fn serve(
     if head {
         return Ok(b.body(empty())?);
     }
-    let stream = slice_stream(app.clone(), key, meta, pq, ua, start, end);
+    let stream = slice_stream(
+        app.clone(),
+        snap.clone(),
+        key,
+        meta,
+        pq,
+        ua,
+        start,
+        end,
+        ctx.failed.clone(),
+    );
     Ok(b.body(stream_body(stream))?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn slice_stream(
     app: Arc<App>,
+    snap: Arc<Snapshot>,
     key: String,
-    meta: Meta,
+    meta: Arc<Meta>,
     pq: String,
     ua: Option<String>,
     start: u64,
     end: u64,
+    failed: Arc<AtomicBool>,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
     async_stream::try_stream! {
         for n in (start / meta.slice)..=(end / meta.slice) {
-            app.ensure_slice(&key, &meta, &pq, ua.as_deref(), n)
-                .await
-                .map_err(|e| {
-                    tracing::warn!("Slice {n} von {}{}: {e:#}", meta.host, meta.path);
-                    app.stats.errors.fetch_add(1, Relaxed);
-                    io::Error::other(e.to_string())
-                })?;
+            let path = app.store.slice_path(&key, &meta.gen, n);
+            // Direkt öffnen: bei Treffern spart das den Extra-Zugriff auf das Dateisystem je Slice
+            let mut f = match fs::File::open(&path).await {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    app.ensure_slice(&snap, &key, &meta, &pq, ua.as_deref(), n)
+                        .await
+                        .map_err(|e| {
+                            tracing::warn!("Slice {n} von {}{}: {e:#}", meta.host, meta.path);
+                            failed.store(true, Relaxed);
+                            io::Error::other(e.to_string())
+                        })?;
+                    fs::File::open(&path).await.inspect_err(|_| failed.store(true, Relaxed))?
+                }
+                Err(e) => {
+                    failed.store(true, Relaxed);
+                    Err(e)?
+                }
+            };
             let (s_start, s_end) = meta.slice_range(n);
             let from = start.max(s_start) - s_start;
             let to = end.min(s_end) - s_start;
-            let mut f = fs::File::open(app.store.slice_path(&key, &meta.gen, n)).await?;
             f.seek(SeekFrom::Start(from)).await?;
-            let mut rs = ReaderStream::with_capacity(f.take(to - from + 1), 256 * 1024);
+            let mut rs = ReaderStream::with_capacity(f.take(to - from + 1), 128 * 1024);
             while let Some(chunk) = rs.next().await {
-                let chunk = chunk?;
-                app.stats.bytes_served.fetch_add(chunk.len() as u64, Relaxed);
-                yield chunk;
+                yield chunk.inspect_err(|_| failed.store(true, Relaxed))?;
             }
         }
     }
@@ -663,18 +809,20 @@ fn slice_stream(
 /// Nicht cachebare Anfragen unverändert an den Ursprung weiterreichen.
 async fn passthrough(
     app: &Arc<App>,
+    snap: &Snapshot,
     host: &str,
     pq: &str,
     range: Option<&str>,
     ua: Option<&str>,
     head: bool,
 ) -> Result<Response<Body>> {
+    let permit = app.upstream_sem.clone().acquire_owned().await?;
     let method = if head {
         reqwest::Method::HEAD
     } else {
         reqwest::Method::GET
     };
-    let mut rb = app.upstream_request(method, host, pq, ua);
+    let mut rb = app.upstream_request(snap, method, host, pq, ua);
     if let Some(r) = range {
         rb = rb.header(reqwest::header::RANGE, r);
     }
@@ -698,12 +846,9 @@ async fn passthrough(
     if head {
         return Ok(b.body(empty())?);
     }
-    let app = app.clone();
     let stream = resp.bytes_stream().map(move |r| {
-        r.inspect(|c| {
-            app.stats.bytes_served.fetch_add(c.len() as u64, Relaxed);
-        })
-        .map_err(io::Error::other)
+        let _held = &permit; // Upstream-Platz bleibt belegt, bis die Antwort fertig ist
+        r.map_err(io::Error::other)
     });
     Ok(b.body(stream_body(stream))?)
 }

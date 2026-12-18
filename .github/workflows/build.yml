@@ -85,7 +85,16 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Unit-Tests
         run: cargo test --locked
-      - name: Integrationstests (Cache und Update gegen Mock-Server)
+      - name: PostgreSQL für die Integrationstests bereitstellen
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql postgresql-client
+          sudo service postgresql start || true
+          for i in $(seq 1 30); do pg_isready -h 127.0.0.1 && break; sleep 1; done
+          pg_isready -h 127.0.0.1
+          sudo -u postgres psql -c "CREATE ROLE wctest LOGIN CREATEDB PASSWORD 'wctest'"
+          echo "WINCACHE_TEST_PG=postgresql://wctest:wctest@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
+      - name: Integrationstests (Cache, Anmeldung, HTTPS und Update gegen Mock-Server und PostgreSQL)
         run: bash tests/run.sh
       - uses: taiki-e/install-action@v2
         with:
@@ -118,30 +127,20 @@ jobs:
         run: cargo test --locked
       - name: Release-Build
         run: cargo build --release --locked
-      - name: Start prüfen
+      - name: Programm prüfen
         shell: pwsh
         run: |
           $exe = Join-Path $PWD 'target\release\wincache.exe'
           $v = (& $exe --version) -join ' '
           Write-Host $v
           if ($v -notmatch [regex]::Escape($env:WINCACHE_VERSION)) { throw "Falsche Version: $v" }
+          # Ohne erreichbare Datenbank muss die Einrichtung sauber scheitern (der echte Start mit PostgreSQL wird
+          # im Installationstest geprüft).
           $dir = Join-Path $env:RUNNER_TEMP 'wc-smoke'
-          $p = Start-Process -FilePath $exe -PassThru -ArgumentList @(
-            '--listen', '127.0.0.1:18080', '--admin-listen', '127.0.0.1:18081',
-            '--data-dir', $dir, '--update-check-hours', '0', '--log-file', (Join-Path $dir 'wincache.log'))
-          try {
-            $ok = $false
-            for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
-              try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18081/healthz).StatusCode -eq 200 }
-              catch { Start-Sleep -Milliseconds 500 }
-            }
-            if (-not $ok) { throw 'WinCache startet nicht' }
-            if (-not (Test-Path (Join-Path $dir 'admin-token'))) { throw 'admin-token wurde nicht erzeugt' }
-            $u = Invoke-RestMethod http://127.0.0.1:18081/api/update
-            Write-Host ("Update-Status: Version {0}, Installation moeglich: {1}" -f $u.current, $u.can_install)
-          } finally {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-          }
+          & $exe --data-dir $dir db-setup --host 127.0.0.1 --port 1 --database x --user x --sslmode disable
+          if ($LASTEXITCODE -eq 0) { throw 'db-setup haette ohne Datenbank fehlschlagen muessen' }
+          Write-Host "db-setup ohne Datenbank: Exitcode $LASTEXITCODE (erwartet)"
+          if (Test-Path (Join-Path $dir 'database.json')) { throw 'database.json darf bei einem Fehler nicht entstehen' }
       - name: Inno Setup bereitstellen
         shell: pwsh
         run: |
@@ -180,19 +179,27 @@ jobs:
         with:
           name: deb
           path: pkg
-      - name: Installieren
+      - name: PostgreSQL und Paket installieren
         run: |
           sudo apt-get update -qq
+          sudo apt-get install -y postgresql
+          sudo service postgresql start || true
+          for i in $(seq 1 30); do pg_isready && break; sleep 1; done
           sudo apt-get install -y ./pkg/wincache_*.deb
-      - name: Dienst läuft
+      - name: Dienst läuft, Datenbank wurde eingerichtet
         run: |
-          for i in $(seq 1 20); do
+          for i in $(seq 1 30); do
             curl -fsS http://127.0.0.1:8080/healthz && break
             sleep 1
           done
           systemctl is-active wincache
           systemctl is-enabled wincache wincache-update.path
-          curl -fsS http://127.0.0.1:8080/api/update
+          test -f /var/lib/wincache/database.json
+          test "$(stat -c %a /var/lib/wincache/database.json)" = 600
+          curl -fsS http://127.0.0.1:8080/api/overview | jq -e '.db.ok == true'
+          curl -fsS http://127.0.0.1:8080/api/session | jq -e '.setup_mode == true'
+          curl -fsS http://127.0.0.1:8080/api/update | jq .
+          sudo -u postgres psql -lqt | cut -d'|' -f1 | grep -qw wincache
       - name: Update über den Helfer einspielen (gleiche Version erneut)
         run: |
           sudo -u wincache cp pkg/wincache_*.deb /var/lib/wincache/updates/pending.deb
@@ -205,13 +212,17 @@ jobs:
           sleep 3
           systemctl is-active wincache
           test ! -e /var/lib/wincache/updates/pending.deb
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8080/healthz && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8080/api/overview | jq -e '.db.ok == true'
       - name: Protokolle
         if: always()
         run: |
           sudo journalctl -u wincache -u wincache-update --no-pager -n 80 || true
-      - name: Entfernen
+      - name: Entfernen (purge löscht auch die lokale Datenbank)
         if: always()
-        run: sudo apt-get purge -y wincache
+        run: |
+          sudo apt-get purge -y wincache
+          if sudo -u postgres psql -lqt | cut -d'|' -f1 | grep -qw wincache; then echo "Datenbank wincache blieb übrig"; exit 1; fi
 
   windows-install-test:
     name: Test - Installer, Aufgabenplanung und Update-Aufruf
@@ -223,38 +234,66 @@ jobs:
         with:
           name: installer
           path: pkg
-      - name: Installieren
+      - name: PostgreSQL bereitstellen
         shell: pwsh
         run: |
-          # Testports vorab festlegen; der Installer überschreibt eine vorhandene Konfiguration nicht.
-          $data = Join-Path $env:ProgramData 'WinCache'
-          New-Item -ItemType Directory -Force $data | Out-Null
-          @'
-          listen = "127.0.0.1:18080"
-          admin-listen = "127.0.0.1:18081"
-          update-check-hours = 0
-          data-dir = 'C:\ProgramData\WinCache'
-          log-file = 'C:\ProgramData\WinCache\wincache.log'
-          '@ -replace '(?m)^\s+', '' | Set-Content -Encoding ascii (Join-Path $data 'wincache.toml')
+          choco install postgresql16 -y --no-progress --params '/Password:wctest'
+          $svc = Get-Service | Where-Object { $_.Name -like 'postgresql*' -and $_.Status -eq 'Running' } | Select-Object -First 1
+          if (-not $svc) {
+            $svc = Get-Service | Where-Object { $_.Name -like 'postgresql*' } | Select-Object -First 1
+            if ($svc) { Start-Service $svc.Name }
+          }
+          $ok = $false
+          for ($i = 0; $i -lt 60 -and -not $ok; $i++) {
+            $ok = (Test-NetConnection 127.0.0.1 -Port 5432 -WarningAction SilentlyContinue).TcpTestSucceeded
+            if (-not $ok) { Start-Sleep -Seconds 1 }
+          }
+          if (-not $ok) { throw 'PostgreSQL antwortet nicht' }
+      - name: Installieren (still, mit Datenbankparametern)
+        shell: pwsh
+        env:
+          WINCACHE_DB_PASSWORD: wctest
+        run: |
           $setup = (Get-ChildItem pkg -Filter 'WinCache-Setup-*.exe').FullName
-          $p = Start-Process $setup -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/LOG=$env:RUNNER_TEMP\setup.log"
+          $p = Start-Process $setup -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
+            '/DBHOST=127.0.0.1', '/DBPORT=5432', '/DBNAME=postgres', '/DBUSER=postgres', '/DBSSL=disable', "/LOG=$env:RUNNER_TEMP\setup.log"
           if ($p.ExitCode -ne 0) { throw "Installer-Exitcode $($p.ExitCode)" }
           if (-not (Get-ScheduledTask -TaskName WinCache)) { throw 'Aufgabe WinCache fehlt' }
+          if (-not (Test-Path 'C:\ProgramData\WinCache\database.json')) { throw 'database.json wurde nicht angelegt' }
       - name: WinCache läuft
         shell: pwsh
         run: |
           $ok = $false
-          for ($i = 0; $i -lt 40 -and -not $ok; $i++) {
-            try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18081/healthz).StatusCode -eq 200 }
+          for ($i = 0; $i -lt 60 -and -not $ok; $i++) {
+            try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8080/healthz).StatusCode -eq 200 }
             catch { Start-Sleep -Milliseconds 500 }
           }
-          if (-not $ok) { throw 'WinCache antwortet nicht'; }
-          $u = Invoke-RestMethod http://127.0.0.1:18081/api/update
+          if (-not $ok) { throw 'WinCache antwortet nicht' }
+          $o = Invoke-RestMethod http://127.0.0.1:8080/api/overview
+          if (-not $o.db.ok) { throw 'Datenbank nicht verbunden' }
+          $ses = Invoke-RestMethod http://127.0.0.1:8080/api/session
+          if (-not $ses.setup_mode) { throw 'Einrichtungsmodus erwartet' }
+          $u = Invoke-RestMethod http://127.0.0.1:8080/api/update
           $u | ConvertTo-Json -Depth 3
           if (-not $u.can_install) { throw 'Installation ueber das Web-Interface waere nicht moeglich' }
           $acl = (Get-Acl 'C:\ProgramData\WinCache').Access | ForEach-Object { $_.IdentityReference.Value }
           Write-Host "ACL: $($acl -join ', ')"
           if ($acl -contains 'BUILTIN\Users') { throw 'Datenverzeichnis ist fuer Benutzer lesbar' }
+      - name: Neustart über das Web-Interface (Exitcode 75 muss die Aufgabe neu starten)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $before = (Get-Process wincache -ErrorAction Stop).Id
+          Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/restart -Headers @{ 'X-WinCache' = '1' } -ContentType 'application/json' -Body '{}' | Out-Null
+          $ok = $false
+          for ($i = 0; $i -lt 120 -and -not $ok; $i++) {
+            Start-Sleep -Seconds 1
+            $p = Get-Process wincache -ErrorAction SilentlyContinue
+            if ($p -and $p.Id -ne $before) {
+              try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8080/healthz).StatusCode -eq 200 } catch { }
+            }
+          }
+          if (-not $ok) { throw 'WinCache wurde nach dem angeforderten Neustart nicht von der Aufgabenplanung neu gestartet' }
       - name: Update-Aufruf (Installer per einmaliger SYSTEM-Aufgabe, wie die App es tut)
         shell: pwsh
         run: |
@@ -278,7 +317,7 @@ jobs:
           Get-Content "$dir\update.log" -Tail 15
           $ok = $false
           for ($i = 0; $i -lt 40 -and -not $ok; $i++) {
-            try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18081/healthz).StatusCode -eq 200 }
+            try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8080/healthz).StatusCode -eq 200 }
             catch { Start-Sleep -Milliseconds 500 }
           }
           if (-not $ok) { throw 'WinCache lief nach dem Update nicht wieder an' }

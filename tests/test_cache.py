@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
-"""Integrationstest: erwartet Mock-Origin auf :9000 und Cache-Server auf :18080 / Admin :18081 (Token 'secret')."""
-import http.client, json, sys, threading
+"""Integrationstest des Caches: Mock-Ursprung :9000, WinCache mit eigener PostgreSQL-Datenbank (Cache :18080, Web :18081).
+
+Aufruf: python3 -I tests/test_cache.py   (Programm: WINCACHE_BIN, Datenbank: WINCACHE_TEST_PG)
+"""
+import json, pathlib, sys, threading, time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import harness as H
 
 PAT = bytes((i * 7 + 3) % 251 for i in range(251))
 N = 10_000_123
 ORIGIN = "cacheHostOrigin=dl.delivery.mp.microsoft.com"
-fails = 0
+check = H.Checker()
+inst = None
+
+
+def ok(cond, name, extra=""):
+    check(name, cond, extra)
 
 
 def expected(a, b, ver=0):
@@ -15,25 +26,11 @@ def expected(a, b, ver=0):
 
 
 def req(port, path, headers=None, method="GET", timeout=60):
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-    c.request(method, path, headers=headers or {})
-    r = c.getresponse()
-    body = r.read()
-    h = {k.lower(): v for k, v in r.getheaders()}
-    c.close()
-    return r.status, h, body
+    return H.request(port, method, path, headers=headers, timeout=timeout)
 
 
 cache = lambda p, **kw: req(18080, p, **kw)
-admin = lambda p, **kw: req(18081, p, **kw)
 origin = lambda p, **kw: req(9000, p, **kw)
-
-
-def ok(cond, name, extra=""):
-    global fails
-    print(("PASS " if cond else "FAIL ") + name + (f"  [{extra}]" if extra and not cond else ""))
-    if not cond:
-        fails += 1
 
 
 def olog():
@@ -44,7 +41,18 @@ def url(name, extra=""):
     return f"/filestreamingservice/files/abc/{name}?P1=tok{extra}&{ORIGIN}"
 
 
-def main():
+def wait_flush(pred, secs=15):
+    """Die Statistik wird alle 5 s in die Datenbank geschrieben."""
+    end = time.time() + secs
+    while time.time() < end:
+        v = pred()
+        if v:
+            return v
+        time.sleep(0.5)
+    return None
+
+
+def run():
     origin("/__reset")
 
     # 1) Kaltstart: voller Download
@@ -91,7 +99,7 @@ def main():
 
     # 6) Kleine Datei (ein Slice)
     s, h, b = cache(url("small.bin"))
-    ok(s == 200 and b == expected(0, 99_999), "kleine Datei")
+    ok(s == 200 and b == expected(0, 99_999) and h.get("x-cache") == "MISS", "kleine Datei (erster Abruf = MISS)", str(h.get("x-cache")))
     s, h, b = cache(url("small.bin"), headers={"Range": "bytes=10-19"})
     ok(s == 206 and b == expected(10, 19), "kleine Datei Range")
 
@@ -137,39 +145,117 @@ def main():
     ok(s == 200 and b == expected(0, N - 1, 5), "danach: komplette neue Version korrekt")
     origin("/__set?ver=0&etag=%22v1%22")
 
-    # 12) Admin-API
-    s, h, b = admin("/api/stats")
-    st = json.loads(b)
-    ok(s == 200 and st["requests"] > 20 and st["hits"] >= 1 and st["bytes_served"] > N and st["cache_objects"] >= 3, "Admin: /api/stats", str(st))
-    s, h, b = admin("/api/requests")
-    rq = json.loads(b)
-    ok(s == 200 and len(rq) > 10 and {"t", "client", "host", "path", "status", "cache", "bytes"} <= set(rq[0]), "Admin: /api/requests")
-    s, h, b = admin("/api/objects?q=big2")
-    ob = json.loads(b)
-    ok(s == 200 and ob["matching"] == 1 and ob["items"][0]["slices_cached"] == 10 and ob["items"][0]["total"] == N, "Admin: /api/objects Filter + Slices", str(ob)[:200])
-    s, h, b = admin("/api/config")
-    ok(s == 200 and "windowsupdate.com" in json.loads(b)["allowed"], "Admin: /api/config")
-    s, h, b = admin("/")
-    ok(s == 200 and b.startswith(b"<!DOCTYPE html>") and "text/html" in h["content-type"], "Admin: HTML-Seite")
-    s, *_ = admin("/api/purge?key=" + ob["items"][0]["key"], method="POST")
-    ok(s == 401, "Löschen ohne Token -> 401", str(s))
-    s, *_ = admin("/api/purge?key=" + ob["items"][0]["key"], method="POST", headers={"x-admin-token": "falsch"})
-    ok(s == 401, "Löschen mit falschem Token -> 401", str(s))
-    s, *_ = admin("/api/purge?key=../../etc", method="POST", headers={"x-admin-token": "secret"})
+    # 12) Web-API (Einrichtungsmodus: Zugriff von localhost ohne Anmeldung)
+    api = inst.session
+    s, ov = api.get("/overview")
+    live = ov["live"] if s == 200 else {}
+    ok(s == 200 and live["requests"] > 20 and live["hits"] >= 1 and live["bytes_served"] > N and ov["cache"]["objects"] >= 3,
+       "Web-API: /api/overview", str(ov)[:300])
+    ok(ov["db"]["ok"] and ov["db"]["dropped_events"] == 0 and ov["db"]["flush_errors"] == 0, "Datenbank erreichbar, keine verlorenen Ereignisse")
+    s, lv = api.get("/requests/live")
+    items = lv["items"] if s == 200 else []
+    ok(s == 200 and len(items) > 10 and {"t", "client", "host", "path", "status", "cache", "bytes"} <= set(items[0]), "Web-API: /api/requests/live")
+    ok(any("big2.bin" in e["path"] and e["cache"] == "MISS" for e in items) and any(e["cache"] == "HIT" for e in items), "Live-Anfragen enthalten Pfade und Cache-Status")
+    s, ob = api.get("/cache/objects?q=big2&fresh=1")
+    big2 = ob["items"][0] if s == 200 and ob["items"] else {}
+    ok(s == 200 and ob["total"] == 1 and big2.get("slices_cached") == 10 and big2.get("total") == N, "Web-API: Cache-Inhalt mit Filter und Slices", str(ob)[:300])
+    s, st = api.get("/settings")
+    ok(s == 200 and st["settings"]["slice_kb"] == 1024 and "windowsupdate.com" in " ".join(st["defaults"]["allow_hosts"]), "Web-API: /api/settings", str(st)[:200])
+    s, h, b = req(18081, "/")
+    ok(s == 200 and b.lstrip().lower().startswith(b"<!doctype html>") and "text/html" in h["content-type"], "Web-Interface: HTML-Seite")
+    s, h, b = req(18081, "/app.js")
+    ok(s == 200 and b"Entwickelt mit Claude" in b, "Web-Interface: app.js ausgeliefert")
+
+    # 13) Schreibschutz: ohne Kopfzeile und von fremdem Ursprung
+    key = big2["key"]
+    s, h, b = H.request(18081, "POST", "/api/cache/purge", headers={"Content-Type": "application/json"}, body=json.dumps({"key": key}).encode())
+    ok(s == 403, "Löschen ohne X-WinCache-Kopfzeile -> 403", str(s))
+    s, h, b = H.request(18081, "POST", "/api/cache/purge", headers={"Content-Type": "application/json", "X-WinCache": "1", "Origin": "http://evil.example"},
+                        body=json.dumps({"key": key}).encode())
+    ok(s == 403, "Löschen mit fremdem Origin -> 403", str(s))
+    s, j = api.post("/cache/purge", {"key": "../../etc"})
     ok(s == 400, "ungültiger Schlüssel -> 400", str(s))
-    s, *_ = admin("/api/purge?key=" + ob["items"][0]["key"], method="POST", headers={"x-admin-token": "secret"})
-    ok(s == 200, "Löschen mit Token", str(s))
-    ob2 = json.loads(admin("/api/objects?q=big2")[2])
-    ok(ob2["matching"] == 0, "Objekt nach Löschen weg")
+    s, j = api.post("/cache/purge", {"key": key})
+    ok(s == 200 and j["removed"] == 1, "Löschen mit gültiger Anfrage", f"{s} {j}")
+    time.sleep(0.2)
+    s, ob2 = api.get("/cache/objects?q=big2&fresh=1")
+    ok(s == 200 and ob2["total"] == 0, "Objekt nach Löschen weg", str(ob2)[:200])
     s, h, b = cache(url("big2.bin"))
     ok(s == 200 and b == expected(0, N - 1) and h["x-cache"] == "MISS", "gelöschtes Objekt wird neu geladen")
-    s, h, b = admin("/api/history")
-    ok(s == 200 and isinstance(json.loads(b), list), "Admin: /api/history")
     s, h, b = cache("/healthz")
     ok(s == 200 and b == b"ok", "Cache: /healthz")
 
-    print("\nFEHLER:", fails)
-    sys.exit(1 if fails else 0)
+    # 14) Einstellungen im laufenden Betrieb: Host freigeben, Bypass, ohne Neustart
+    s, h, b = cache("/x/small.bin?cacheHostOrigin=extra.example.org")
+    ok(s == 403, "vor der Freigabe: fremder Host abgelehnt", str(s))
+    inst.set(allow_hosts=["dl.delivery.mp.microsoft.com", "extra.example.org"])
+    origin("/__reset")
+    s, h, b = cache("/x/small.bin?cacheHostOrigin=extra.example.org")
+    ok(s == 200 and h.get("x-cache") == "MISS" and olog()[0]["host"] == "extra.example.org", "nach der Freigabe sofort wirksam (ohne Neustart)", f"{s} {h.get('x-cache')}")
+    s, j = api.post("/settings", {"settings": {"allow_hosts": ["a b"]}})
+    ok(s == 400, "ungültiger Host in den Einstellungen wird abgelehnt", f"{s} {j}")
+    s, j = api.post("/settings", {"settings": {"slice_kb": 3}})
+    ok(s == 400, "unsinnige Slice-Größe wird abgelehnt", f"{s} {j}")
+    s, j = api.post("/settings", {"settings": {"gibt_es_nicht": 1}})
+    ok(s == 400, "unbekannte Einstellung wird abgelehnt", f"{s} {j}")
+    inst.set(bypass_hosts=["ctldl.windowsupdate.com", "extra.example.org"])
+    origin("/__reset")
+    cache("/x/small.bin?cacheHostOrigin=extra.example.org")
+    s, h, b = cache("/x/small.bin?cacheHostOrigin=extra.example.org")
+    ok(h.get("x-cache") == "BYPASS" and len(olog()) == 2, "Bypass-Liste wirkt sofort")
+
+    # 15) Statistik landet in PostgreSQL
+    summ = wait_flush(lambda: (lambda s, j: j if s == 200 and j["requests"] > 20 else None)(*api.get("/summary?range=1h")))
+    ok(summ is not None and summ["hits"] >= 1 and summ["misses"] >= 3 and summ["served"] > N, "Statistik: /api/summary aus der Datenbank", str(summ))
+    s, ser = api.get("/series?range=1h")
+    ok(s == 200 and ser["points"] and sum(p["requests"] for p in ser["points"]) == summ["requests"], "Statistik: Zeitreihe stimmt mit der Summe überein")
+    s, cl = api.get("/clients?range=1h")
+    ok(s == 200 and cl["items"] and cl["items"][0]["client"] == "127.0.0.1", "Statistik: Clients", str(cl)[:200])
+    s, hs = api.get("/hosts?range=1h")
+    ok(s == 200 and any(x["host"] == "dl.delivery.mp.microsoft.com" for x in hs["items"] if isinstance(x, dict)) if isinstance(hs, dict) and "items" in hs else s == 200,
+       "Statistik: Quellen", str(hs)[:200])
+    s, rq = api.get("/requests?hours=1&cache=HIT")
+    ok(s == 200 and rq["items"] and all(r["cache"] == "HIT" for r in rq["items"]), "Anfragen aus der Datenbank (Filter HIT)", str(rq)[:200])
+    s, rq = api.get("/requests?hours=1&path=big3")
+    ok(s == 200 and rq["items"] and all("big3" in r["path"] for r in rq["items"]), "Anfragen aus der Datenbank (Pfadfilter)")
+    s, lg = api.get("/logs?level=5")
+    ok(s == 200 and any("Einstellungen geändert" in r["message"] for r in lg["items"]), "Protokoll: Änderung der Einstellungen steht im Audit-Protokoll", str(lg)[:300])
+    s, lg = api.get("/logs?level=5&audit=1")
+    ok(s == 200 and lg["items"] and all("audit" in r.get("target", "audit") for r in lg["items"]), "Protokoll: Audit-Filter")
+    ok(inst.sql("SELECT count(*) FROM metrics_minute")[0] != "0", "metrics_minute enthält Daten")
+    s, db = api.get("/dbinfo")
+    ok(s == 200 and db, "Web-API: /api/dbinfo")
+
+
+def outage():
+    """Die Datenbank verschwindet im Betrieb: der Cache liefert weiter, die Übersicht meldet den Fehler."""
+    api = inst.session
+    H.psql(f'DROP DATABASE "{inst.db}" WITH (FORCE)')
+    time.sleep(1)
+    s, h, b = cache(url("big.bin"), headers={"Range": "bytes=1000-1999"})
+    ok(s == 206 and b == expected(1000, 1999) and h.get("x-cache") == "HIT", "Datenbank weg: gecachte Inhalte werden weiter ausgeliefert", f"{s} {h.get('x-cache')}")
+    s, h, b = cache("/x/small.bin?cacheHostOrigin=evil.example.com")
+    ok(s == 403, "Datenbank weg: Einstellungen (Allowlist) gelten weiter", str(s))
+    res = wait_flush(lambda: (lambda s, j: j if s == 200 and j["db"]["flush_errors"] > 0 else None)(*api.get("/overview")), secs=20)
+    ok(res is not None and res["db"]["ok"] is False, "Datenbank weg: Übersicht meldet den Fehler", str(res and res["db"]))
+    s, h, b = cache(url("big.bin"), headers={"Range": "bytes=2000-2999"})
+    ok(s == 206 and b == expected(2000, 2999), "Datenbank weg: Cache bleibt auch nach dem fehlgeschlagenen Schreiben nutzbar")
+
+
+def main():
+    global inst
+    tmp = H.tmpdir("wc-cache-")
+    H.spawn([sys.executable, str(H.ROOT / "tests" / "mock_origin.py"), "9000"])
+    time.sleep(0.8)
+    try:
+        inst = H.Instance(tmp, port=18080, settings={"allow_hosts": ["dl.delivery.mp.microsoft.com", "windowsupdate.com"]})
+        run()
+        outage()
+    finally:
+        H.cleanup()
+        H.rm(tmp)
+    print("\nFEHLER:", check.fails)
+    sys.exit(check.finish())
 
 
 main()

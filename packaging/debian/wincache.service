@@ -1,16 +1,22 @@
 [Unit]
 Description=WinCache – Caching-Server für Microsoft-Inhalte
 Documentation=https://github.com/Wolken-Group/WinCache
-After=network-online.target
+After=network-online.target postgresql.service
 Wants=network-online.target
+# Erst starten, wenn die Datenbank eingerichtet ist (wincache db-setup, bei der Installation automatisch)
+ConditionPathExists=|/var/lib/wincache/database.json
+ConditionPathExists=|/etc/default/wincache
 
 [Service]
 Type=simple
 User=wincache
 Group=wincache
-ExecStart=/usr/bin/wincache --config /etc/wincache/wincache.toml
-Restart=on-failure
-RestartSec=5
+EnvironmentFile=-/etc/default/wincache
+ExecStart=/usr/bin/wincache --data-dir /var/lib/wincache
+# Das Web-Interface kann einen Neustart anfordern (Beenden mit Code 75)
+Restart=always
+RestartSec=3
+SuccessExitStatus=75
 LimitNOFILE=65536
 TimeoutStopSec=15
 

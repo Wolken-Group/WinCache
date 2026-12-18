@@ -1,4 +1,4 @@
-//! Start-Vorbereitung: Logdatei mit Rotation und Admin-Token-Datei.
+//! Start-Vorbereitung: Protokollierung (Datei mit Rotation, Konsole, Datenbank).
 
 use anyhow::{Context, Result};
 use std::{
@@ -86,49 +86,99 @@ impl Write for RotatingFile {
     }
 }
 
-pub fn init_logging(log_file: Option<&Path>) -> Result<()> {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("wincache=info"));
-    match log_file {
-        Some(p) => {
-            let w = RotatingFile::open(p, LOG_MAX_BYTES, LOG_KEEP)
-                .with_context(|| format!("Logdatei {} nicht beschreibbar", p.display()))?;
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_ansi(false)
-                .with_writer(Mutex::new(w))
-                .init();
-        }
-        None => tracing_subscriber::fmt().with_env_filter(filter).init(),
-    }
-    Ok(())
+/// Eine Zeile für das Protokoll in der Datenbank (Tabelle app_log)
+pub struct LogLine {
+    pub level: i16,
+    pub target: String,
+    pub message: String,
 }
 
-/// Admin-Token aus der Datei lesen oder beim ersten Start erzeugen.
-pub fn load_or_create_token(path: &Path) -> Result<String> {
-    if let Ok(t) = fs::read_to_string(path) {
-        let t = t.trim().to_string();
-        if !t.is_empty() {
-            return Ok(t);
+struct DbLayer {
+    tx: tokio::sync::mpsc::Sender<LogLine>,
+}
+
+struct MessageVisitor(String);
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        if f.name() == "message" {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{v:?}");
         }
     }
-    let mut raw = [0u8; 24];
-    getrandom::getrandom(&mut raw).map_err(|e| anyhow::anyhow!("Zufallsquelle: {e}"))?;
-    let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+        if f.name() == "message" {
+            self.0.push_str(v);
+        }
     }
-    let mut f = opts
-        .open(path)
-        .with_context(|| format!("Token-Datei {} nicht beschreibbar", path.display()))?;
-    f.write_all(token.as_bytes())?;
-    f.write_all(b"\n")?;
-    Ok(token)
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DbLayer {
+    fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let meta = e.metadata();
+        let level = match *meta.level() {
+            tracing::Level::ERROR => 1,
+            tracing::Level::WARN => 2,
+            tracing::Level::INFO => 3,
+            _ => return,
+        };
+        if !meta.target().starts_with("wincache") {
+            return;
+        }
+        let mut v = MessageVisitor(String::new());
+        e.record(&mut v);
+        if v.0.is_empty() {
+            return;
+        }
+        let mut message = v.0;
+        if message.len() > 2000 {
+            let mut cut = 2000;
+            while !message.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            message.truncate(cut);
+        }
+        // Läuft die Datenbank nicht oder ist die Warteschlange voll, geht die Zeile nur hier verloren (die Datei hat sie).
+        let _ = self.tx.try_send(LogLine {
+            level,
+            target: meta.target().to_string(),
+            message,
+        });
+    }
+}
+
+/// Protokollierung: Datei `<data-dir>/wincache.log` (rotierend, immer), Konsole bzw. Journal (nicht unter Windows),
+/// und Meldungen ab INFO für das Protokoll im Web-Interface (Datenbank). Gibt die Warteschlange für den
+/// Datenbank-Schreiber zurück.
+pub fn init_logging(data_dir: &Path) -> Result<tokio::sync::mpsc::Receiver<LogLine>> {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("wincache=info"));
+    let path = data_dir.join("wincache.log");
+    let w = RotatingFile::open(&path, LOG_MAX_BYTES, LOG_KEEP)
+        .with_context(|| format!("Logdatei {} nicht beschreibbar", path.display()))?;
+    let (tx, rx) = tokio::sync::mpsc::channel(4096);
+    let file = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(Mutex::new(w));
+    let console =
+        (!cfg!(windows)).then(|| tracing_subscriber::fmt::layer().with_writer(io::stderr));
+    tracing_subscriber::registry()
+        .with(file.with_filter(filter.clone_filter()))
+        .with(console.map(|c| c.with_filter(filter.clone_filter())))
+        .with(DbLayer { tx }.with_filter(filter.clone_filter()))
+        .init();
+    Ok(rx)
+}
+
+trait CloneFilter {
+    fn clone_filter(&self) -> EnvFilter;
+}
+
+impl CloneFilter for EnvFilter {
+    fn clone_filter(&self) -> EnvFilter {
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("wincache=info"))
+    }
 }
 
 #[cfg(test)]
@@ -140,25 +190,6 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
-    }
-
-    #[test]
-    fn token_is_created_once_and_private() {
-        let d = tmp("token");
-        let p = d.join("admin-token");
-        let a = load_or_create_token(&p).unwrap();
-        assert_eq!(a.len(), 48);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(load_or_create_token(&p).unwrap(), a);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&p).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

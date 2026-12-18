@@ -1,19 +1,55 @@
 #!/bin/sh
 set -e
 
+DATA=/var/lib/wincache
+
+# Lokale PostgreSQL-Datenbank für WinCache anlegen (nur wenn ein Server auf diesem Rechner läuft).
+provision_db() {
+    command -v psql >/dev/null 2>&1 || return 1
+    command -v runuser >/dev/null 2>&1 || return 1
+    pg() { runuser -u postgres -- psql -X -qtA -v ON_ERROR_STOP=1 "$@"; }
+    pg -c "SELECT 1" >/dev/null 2>&1 || return 1
+    if [ "$(pg -c "SELECT 1 FROM pg_roles WHERE rolname = 'wincache'" 2>/dev/null)" != "1" ]; then
+        pg -c "CREATE ROLE wincache LOGIN" >/dev/null || return 1
+    fi
+    if [ "$(pg -c "SELECT 1 FROM pg_database WHERE datname = 'wincache'" 2>/dev/null)" != "1" ]; then
+        pg -c "CREATE DATABASE wincache OWNER wincache" >/dev/null || return 1
+    fi
+    return 0
+}
+
 case "$1" in
 configure)
     if ! getent passwd wincache >/dev/null 2>&1; then
-        adduser --system --group --home /var/lib/wincache --no-create-home \
+        adduser --system --group --home "$DATA" --no-create-home \
             --shell /usr/sbin/nologin --gecos "WinCache" wincache >/dev/null
     fi
-    install -d -o wincache -g wincache -m 0750 /var/lib/wincache
-    install -d -o wincache -g wincache -m 0750 /var/lib/wincache/updates
+    install -d -o wincache -g wincache -m 0750 "$DATA"
+    install -d -o wincache -g wincache -m 0750 "$DATA/updates"
     install -d -o root -g root -m 0755 /var/lib/wincache-update
-    if [ -f /etc/wincache/wincache.toml ]; then
-        chown root:wincache /etc/wincache/wincache.toml
-        chmod 0640 /etc/wincache/wincache.toml
+
+    # Datenbank einrichten. Der Dienst läuft als Benutzer „wincache“ und meldet sich über den Unix-Socket an
+    # (Peer-Anmeldung, kein Kennwort nötig).
+    if [ ! -f "$DATA/database.json" ] && [ ! -f /etc/default/wincache ]; then
+        if provision_db; then
+            if runuser -u wincache -- /usr/bin/wincache --data-dir "$DATA" db-setup \
+                --host /var/run/postgresql --database wincache --user wincache --sslmode disable; then
+                :
+            else
+                echo "wincache: Die Datenbank konnte nicht eingerichtet werden." >&2
+            fi
+        fi
+        if [ ! -f "$DATA/database.json" ]; then
+            cat >&2 <<MSG
+wincache: Es wurde keine lokale PostgreSQL-Datenbank gefunden bzw. eingerichtet.
+  WinCache braucht PostgreSQL ab Version 14. Datenbank auf einem Server anlegen und dann ausführen:
+    sudo -u wincache env WINCACHE_DB_PASSWORD='…' wincache db-setup --host <server> --database wincache --user wincache --sslmode require
+    sudo systemctl restart wincache
+  Der Dienst startet erst, wenn die Datenbank eingerichtet ist.
+MSG
+        fi
     fi
+    chown -R wincache:wincache "$DATA/database.json" "$DATA/secret.key" 2>/dev/null || true
 
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload || true

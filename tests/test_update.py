@@ -1,289 +1,239 @@
 #!/usr/bin/env python3
 """Integrationstest der Update-Funktion gegen den GitHub-Mock (tests/mock_github.py).
 
-Aufruf: python3 -I tests/test_update.py [Pfad/zu/wincache]
-Startet und beendet nur die eigenen Prozesse.
+Aufruf: python3 -I tests/test_update.py   (Programm: WINCACHE_BIN, Datenbank: WINCACHE_TEST_PG)
+Alle Einstellungen laufen über die Web-API (Einrichtungsmodus, localhost); nur die Test-Umgebung nutzt Umgebungsvariablen.
 """
-import hashlib, json, os, pathlib, shutil, signal, stat, subprocess, sys, tempfile, time, urllib.request, urllib.error
+import hashlib, json, pathlib, subprocess, sys, time
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-BIN = str(pathlib.Path(sys.argv[1]).resolve()) if len(sys.argv) > 1 else str(ROOT / "target" / "release" / "wincache")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import harness as H
+
+ROOT = H.ROOT
 GH = "http://127.0.0.1:9100"
-# Version des getesteten Programms (im CI aus WINCACHE_VERSION, lokal aus Cargo.toml)
-CUR = subprocess.run([BIN, "--version"], capture_output=True, text=True).stdout.split()[-1]
+CUR = subprocess.run([H.BIN, "--version"], capture_output=True, text=True).stdout.split()[-1]
 MAJOR = int(CUR.split(".")[0])
 NEW = f"{MAJOR + 1}.0.0"            # vom Mock angebotenes stabiles Release
 PRE = f"{MAJOR + 2}.0.0-dev"        # vom Mock angebotene Vorabversion
 DEB_NEW = f"wincache_{NEW}_amd64.deb"
 DEB_PRE = f"wincache_{PRE.replace('-', '.')}_amd64.deb"
-fails = []
-procs = []
-
-
-def check(name, cond, extra=""):
-    print(("PASS " if cond else "FAIL ") + name + (f"  [{extra}]" if (extra and not cond) else ""))
-    if not cond:
-        fails.append(name)
-
-
-def http(method, url, headers=None, body=None):
-    data = json.dumps(body).encode() if body is not None else None
-    h = dict(headers or {})
-    if data is not None:
-        h["content-type"] = "application/json"
-    req = urllib.request.Request(url, data=data, method=method, headers=h)
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            raw = r.read()
-            return r.status, (json.loads(raw) if raw[:1] in (b"{", b"[") else raw)
-    except urllib.error.HTTPError as e:
-        raw = e.read()
-        try:
-            return e.code, json.loads(raw)
-        except Exception:
-            return e.code, raw
+check = H.Checker()
+_toggle = [0]
 
 
 def gh_set(**kw):
-    http("GET", GH + "/__set?" + "&".join(f"{k}={int(v) if isinstance(v, bool) else v}" for k, v in kw.items()))
+    H.request(9100, "GET", "/__set?" + "&".join(f"{k}={int(v) if isinstance(v, bool) else v}" for k, v in kw.items()))
 
 
 def gh_log():
-    return http("GET", GH + "/__log")[1]
+    return json.loads(H.request(9100, "GET", "/__log")[2])
 
 
-def wait_port(port, secs=10):
+def make(tmp, name, **kw):
+    """Neue Instanz mit eigener Datenbank; die Test-Hooks stehen in der Umgebung."""
+    d = tmp / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "helper").write_text("#!/bin/sh\nexit 0\n")
+    (d / "helper").chmod(0o755)
+    env = {"WINCACHE_UPDATE_API": kw.pop("api", GH), "WINCACHE_UPDATE_FIRST_CHECK_SECS": "3600",
+           "WINCACHE_APPLY_HELPER": str(d / "helper"), "WINCACHE_UPDATE_RESULT_DIR": str(d / "result")}
+    env.update(kw.pop("env", {}))
+    settings = {"update_repo": "Org/public", "update_check_hours": 0}
+    settings.update(kw.pop("settings", {}))
+    return H.Instance(d, port=18180, settings=settings, env=env, origin="http://127.0.0.1:9", **kw)
+
+
+def log_has(app, text, audit=False, secs=15):
+    """Das Protokoll wird alle 5 s in die Datenbank geschrieben."""
     end = time.time() + secs
     while time.time() < end:
-        try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1).read()
+        s, lg = app.get("/logs?level=3" + ("&audit=1" if audit else ""))
+        if s == 200 and any(text in r["message"] for r in lg["items"]):
             return True
-        except Exception:
-            time.sleep(0.1)
+        time.sleep(0.5)
     return False
 
 
-class App:
-    def __init__(self, tmp, extra=(), port=18180, env=None, token="secret"):
-        self.tmp, self.port = pathlib.Path(tmp), port
-        self.admin = f"http://127.0.0.1:{port + 1}"
-        self.token = token
-        args = [BIN, "--listen", f"127.0.0.1:{port}", "--admin-listen", f"127.0.0.1:{port + 1}",
-                "--data-dir", str(self.tmp / "data"),
-                "--log-file", str(self.tmp / "app.log")]
-        if "--update-api" not in extra:
-            args += ["--update-api", GH]
-        if "--update-check-hours" not in extra:
-            args += ["--update-check-hours", "0"]
-        if token:
-            args += ["--admin-token", token]
-        args += list(extra)
-        e = dict(os.environ, WINCACHE_APPLY_HELPER=str(self.tmp / "helper"))
-        e.update(env or {})
-        self.p = subprocess.Popen(args, cwd=self.tmp, env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        procs.append(self.p)
-        if not wait_port(port + 1):
-            raise SystemExit("App startet nicht: " + (self.tmp / "app.log").read_text())
-
-    def stop(self):
-        self.p.send_signal(signal.SIGTERM)
-        try:
-            self.p.wait(5)
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-
-    def get(self, path):
-        return http("GET", self.admin + path)
-
-    def post(self, path, body=None, token="__default__"):
-        t = self.token if token == "__default__" else token
-        return http("POST", self.admin + path, {"x-admin-token": t} if t else {}, body)
+def recheck(app):
+    """Prüfung erzwingen: Eine geänderte Einstellung verwirft das alte Ergebnis (sonst 10 s Wartezeit)."""
+    _toggle[0] += 1
+    app.set(update_check_hours=_toggle[0] % 2 * 12)
+    return app.post("/update/check")
 
 
 def main():
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="wc-upd-"))
-    (tmp / "helper").write_text("#!/bin/sh\nexit 0\n")
-    mock = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_github.py"), "9100"])
-    procs.append(mock)
+    tmp = H.tmpdir("wc-upd-")
+    H.spawn([sys.executable, str(ROOT / "tests" / "mock_github.py"), "9100"])
     time.sleep(0.8)
     gh_set(version=NEW, pre_version=PRE)
     try:
         run(tmp)
     finally:
-        for p in procs:
-            if p.poll() is None:
-                p.terminate()
-        shutil.rmtree(tmp, ignore_errors=True)
-    print(f"\n{len(fails)} FEHLER" if fails else "\nalle Prüfungen bestanden")
-    sys.exit(1 if fails else 0)
+        H.cleanup()
+        H.rm(tmp)
+    sys.exit(check.finish())
 
 
 def run(tmp):
-    data = tmp / "data"
+    app = make(tmp, "a")
+    data = app.data
     upd = data / "updates"
 
-    # --- Konfigurationsdatei, Token-Datei, Logdatei ----------------------------------
-    (tmp / "wincache.toml").write_text('update-repo = "Org/public"\nmax-size-mb = 123\n')
-    app = App(tmp, token=None)  # kein --admin-token: wird erzeugt
-    tok_file = data / "admin-token"
-    check("Token-Datei wird beim ersten Start erzeugt", tok_file.is_file())
-    check("Token-Datei nur für den Besitzer lesbar", stat.S_IMODE(tok_file.stat().st_mode) == 0o600)
-    app.token = tok_file.read_text().strip()
-    log = (tmp / "app.log").read_text()
-    check("Logdatei enthält den Start", f"WinCache {CUR} startet" in log, log[:200])
-    check("Token steht nicht im Log", app.token not in log)
-    check("Konfigdatei aus ./wincache.toml gelesen (Repository)", app.get("/api/update")[1]["repo"] == "Org/public")
-    check("Konfigdatei: max-size-mb übernommen", app.get("/api/config")[1]["max_bytes"] == 123 * 1024 * 1024)
-    check("Cache-Verzeichnis liegt standardmäßig im Datenverzeichnis", app.get("/api/config")[1]["cache_dir"] == str(data / "cache"))
-    check("automatisch erzeugtes Token erlaubt Schreibzugriff", app.post("/api/sweep")[0] == 200)
-    check("falsches Token wird abgelehnt", app.post("/api/sweep", token="falsch")[0] == 401)
-
-    # --- Prüfen ----------------------------------------------------------------------
-    s, j = app.get("/api/update")
+    # --- Grundzustand, Protokoll ------------------------------------------------------------
+    check("Protokoll in der Datenbank enthält den Start", log_has(app, f"WinCache {CUR}"))
+    s, j = app.get("/update")
     check("vor der ersten Prüfung: kein Update gemeldet", s == 200 and j["update_available"] is False and j["latest"] is None)
     check("aktuelle Version = Build-Version", j["current"] == CUR)
     check("Installation möglich (Helfer vorhanden)", j["can_install"] is True and j["package"] == "deb", str(j))
-    s, j = app.post("/api/update/check", token=None)
-    check("Prüfen braucht kein Token", s == 200)
-    check("neuere Version erkannt", j["update_available"] is True and j["latest"]["version"] == NEW, str(j))
+    check("Repository aus den Einstellungen", j["repo"] == "Org/public")
+
+    # --- Prüfen ----------------------------------------------------------------------------
+    s, j = app.post("/update/check")
+    check("neuere Version erkannt", s == 200 and j["update_available"] is True and j["latest"]["version"] == NEW, str(j))
     check("passendes Paket gewählt", j["latest"]["asset"] == DEB_NEW and j["latest"]["has_checksums"], str(j["latest"]))
     check("Release-Notizen werden mitgeliefert", "etwas Neues" in j["latest"]["notes"])
-    log = gh_log()
-    check("API-Anfrage mit User-Agent und ohne Token", log[-1]["ua"].startswith("wincache/") and log[-1]["auth"] is None, str(log[-1]))
-
-    # --- Installation: Berechtigung --------------------------------------------------
-    check("Installieren ohne Token → 401", app.post("/api/update/install", token=None)[0] == 401)
-    check("Installieren mit falschem Token → 401", app.post("/api/update/install", token="x")[0] == 401)
-    check("Einstellungen ohne Token → 401", app.post("/api/update/settings", {"repo": "A/b"}, token=None)[0] == 401)
+    lg = gh_log()
+    check("API-Anfrage mit User-Agent und ohne Token", lg[-1]["ua"].startswith("wincache/") and lg[-1]["auth"] is None, str(lg[-1]))
+    s, ov = app.get("/overview")
+    check("Übersicht meldet das Update", ov["update"]["available"] is True and ov["update"]["latest"] == NEW, str(ov["update"]))
     check("nichts wurde heruntergeladen", not (upd / "pending.deb").exists())
 
-    # --- Prüfsumme falsch ------------------------------------------------------------
+    # --- Prüfsumme falsch ------------------------------------------------------------------
     gh_set(corrupt=True)
-    s, j = app.post("/api/update/install")
+    s, j = app.post("/update/install")
     check("verfälschtes Paket wird abgelehnt", s == 400 and "Prüfsumme" in j.get("error", ""), str(j))
     check("verfälschtes Paket bleibt nicht liegen", not (upd / "pending.deb").exists() and not list(upd.glob("*.part")))
     gh_set(corrupt=False)
 
-    # --- Keine SHA256SUMS ------------------------------------------------------------
+    # --- Keine SHA256SUMS ------------------------------------------------------------------
     gh_set(nosums=True)
-    s, j = app.post("/api/update/install")
+    s, j = app.post("/update/install")
     check("ohne SHA256SUMS wird nicht installiert", s == 400 and "SHA256SUMS" in j.get("error", ""), str(j))
     gh_set(nosums=False)
 
-    # --- Erfolgreiche Übergabe -------------------------------------------------------
+    # --- Erfolgreiche Übergabe -------------------------------------------------------------
     gh_set(redirect=False)
-    gh_http = gh_log()
-    s, j = app.post("/api/update/install")
+    before = len(gh_log())
+    s, j = app.post("/update/install")
     check("Installation wird übergeben", s == 200 and j.get("ok") is True, str(j))
     pend = upd / "pending.deb"
     expect = hashlib.sha256((f"inhalt von {DEB_NEW}\n".encode()) * 2000).hexdigest()
     check("pending.deb liegt bereit und passt zur Prüfsumme", pend.is_file() and hashlib.sha256(pend.read_bytes()).hexdigest() == expect)
     check("Marker für das Ergebnis geschrieben", json.loads((upd / "last.json").read_text())["target"] == NEW)
-    paths = [e["path"] for e in gh_log()[len(gh_http):]]
+    paths = [e["path"] for e in gh_log()[before:]]
     check("ohne Token: öffentliche Download-URL, kein API-Asset-Aufruf",
           any(p.startswith("/download/" + DEB_NEW) for p in paths) and not any("/releases/assets/" in p for p in paths), str(paths))
-    check("Status nach Übergabe: installing", app.get("/api/update")[1]["status"] == "installing")
-    # Der Helfer (root) würde jetzt installieren und neu starten – hier: Neustart der App
-    pend.unlink()
-    app.stop()
-    app = App(tmp)
-    s, j = app.get("/api/update")
-    lr = j["last_result"]
+    check("Status nach Übergabe: installing", app.get("/update")[1]["status"] == "installing")
+    check("Installation steht im Audit-Protokoll", log_has(app, "Update", audit=True))
+    pend.unlink()                       # Der Helfer (root) würde jetzt installieren und neu starten – hier: nur Neustart
+    app.restart()
+    lr = app.get("/update")[1]["last_result"]
     check("nach Neustart: nicht übernommenes Update wird gemeldet (Version blieb unverändert)",
           lr is not None and lr["ok"] is False and "nicht übernommen" in lr["message"], str(lr))
     check("Marker nach Auswertung entfernt", not (upd / "last.json").exists())
 
-    # --- Schon aktuell ---------------------------------------------------------------
+    # --- Schon aktuell ---------------------------------------------------------------------
     gh_set(version=CUR)
-    app.post("/api/update/check", token=None)
-    time.sleep(10.2)
-    s, j = app.post("/api/update/check", token=None)
+    s, j = recheck(app)
     check("gleiche Version: kein Update", j["update_available"] is False and j["latest"]["version"] == CUR, str(j))
-    s, j = app.post("/api/update/install")
+    s, j = app.post("/update/install")
     check("Installieren bei aktueller Version wird abgelehnt", s == 400 and "neuesten Stand" in j.get("error", ""), str(j))
     gh_set(version=NEW)
 
-    # --- Einstellungen: Repo/Token ändern ---------------------------------------------
-    s, j = app.post("/api/update/settings", {"repo": "kaputt"})
+    # --- Einstellungen: Repo/Token ändern ------------------------------------------------------
+    def put(**kw):
+        return app.post("/settings", {"settings": kw})
+    s, j = put(update_repo="kaputt")
     check("ungültiges Repository wird abgelehnt", s == 400, str(j))
-    s, j = app.post("/api/update/settings", {"repo": "https://evil.example/a/b"})
+    s, j = put(update_repo="https://evil.example/a/b")
     check("fremde URL als Repository wird abgelehnt", s == 400, str(j))
-    s, j = app.post("/api/update/settings", {"token": "hat leer zeichen"})
+    s, j = put(update_token="hat leer zeichen")
     check("Token mit Leerzeichen wird abgelehnt", s == 400, str(j))
-    s, j = app.post("/api/update/settings", {"repo": "https://github.com/Org/private.git", "prereleases": False})
-    check("Repository per URL änderbar", s == 200 and j["repo"] == "Org/private", str(j))
-    time.sleep(0.2)
-    s, j = app.post("/api/update/check", token=None)
-    check("privates Repo ohne Token: verständliche Fehlermeldung", s == 502 and "Token" in j.get("error", ""), str(j))
-    s, j = app.post("/api/update/settings", {"token": "falsches"})
-    s, j = app.post("/api/update/check", token=None)
-    check("falscher GitHub-Token: 401 wird erklärt", s == 502 and "401" in j.get("error", ""), str(j))
-    s, j = app.post("/api/update/settings", {"token": "tok123"})
-    check("Token gesetzt, aber nie ausgeliefert", s == 200 and j["token_set"] is True and "tok123" not in json.dumps(j))
-    check("Token auch nicht in /api/config", "tok123" not in json.dumps(app.get("/api/config")[1]))
-    sf = data / "settings.json"
-    check("settings.json nur für den Besitzer lesbar", stat.S_IMODE(sf.stat().st_mode) == 0o600)
-    time.sleep(10.2)
-    s, j = app.post("/api/update/check", token=None)
+    s, j = put(update_repo="https://github.com/Org/private.git", update_prereleases=False)
+    check("Repository per URL änderbar", s == 200 and j["settings"]["update_repo"] == "Org/private", str(j)[:200])
+    s, j = app.post("/update/check")
+    check("privates Repo ohne Token: verständliche Fehlermeldung", s in (400, 502) and "Token" in j.get("error", ""), str(j))
+    put(update_token="falsches")
+    s, j = app.post("/update/check")
+    check("falscher GitHub-Token: 401 wird erklärt", s in (400, 502) and "401" in j.get("error", ""), str(j))
+    s, j = put(update_token="tok123")
+    check("Token gesetzt, aber nie ausgeliefert", s == 200 and j["secrets"]["update_token_set"] is True and "tok123" not in json.dumps(j))
+    check("Token auch nicht in der Datenbank im Klartext", "tok123" not in app.sql("SELECT coalesce(string_agg(encode(data,'escape'),','),'') FROM secrets"))
+    check("Token weder in Einstellungen noch in der Übersicht", "tok123" not in json.dumps(app.get("/settings")[1]) + json.dumps(app.get("/overview")[1]))
+    s, j = app.post("/update/check")
     check("privates Repo mit Token: Release gefunden", s == 200 and j["update_available"] and j["latest"]["version"] == NEW, str(j))
-    gh_http = gh_log()
+    before = len(gh_log())
     gh_set(redirect=True)
-    s, j = app.post("/api/update/install")
+    s, j = app.post("/update/install")
     check("privates Repo: Installation über API-URL mit Weiterleitung", s == 200, str(j))
-    new = [e for e in gh_log()[len(gh_http):] if "/releases/assets/" in e["path"]]
+    new = [e for e in gh_log()[before:] if "/releases/assets/" in e["path"]]
     check("API-Asset-Aufrufe mit Token und octet-stream", new and all(e["auth"] == "Bearer tok123" and "octet-stream" in e["accept"] for e in new), str(new))
     check("pending.deb bei privatem Repo vorhanden", (upd / "pending.deb").is_file())
     (upd / "pending.deb").unlink()
     gh_set(redirect=False)
 
-    # --- Token nur an den API-Host -----------------------------------------------------
+    # --- Token nur an den API-Host ------------------------------------------------------------
     gh_set(foreign=True)
-    time.sleep(10.2)
-    app.post("/api/update/check", token=None)
-    gh_http = gh_log()
-    s, j = app.post("/api/update/install")
-    check("Asset-URL auf fremdem Host: Token wird nicht gesendet, Installation abgelehnt",
-          s == 400 and "API-Host" in j.get("error", ""), str(j))
-    check("kein Aufruf an den fremden Host mit Token", not any(e["auth"] for e in gh_log()[len(gh_http):] if "/releases/assets/" in e["path"]))
+    recheck(app)
+    before = len(gh_log())
+    s, j = app.post("/update/install")
+    check("Asset-URL auf fremdem Host: Token wird nicht gesendet, Installation abgelehnt", s == 400 and "API-Host" in j.get("error", ""), str(j))
+    check("kein Aufruf an den fremden Host mit Token", not any(e["auth"] for e in gh_log()[before:] if "/releases/assets/" in e["path"]))
     gh_set(foreign=False)
 
-    # --- Vorabversionen ----------------------------------------------------------------
-    app.post("/api/update/settings", {"token": "", "repo": "Org/public"})
-    check("Token entfernbar", app.get("/api/update")[1]["token_set"] is False)
-    time.sleep(10.2)
-    j = app.post("/api/update/check", token=None)[1]
+    # --- Vorabversionen -------------------------------------------------------------------------
+    put(update_token="", update_repo="Org/public")
+    check("Token entfernbar", app.get("/update")[1]["token_set"] is False)
+    j = recheck(app)[1]
     check("ohne Vorabversionen: nur das stabile Release", j["latest"]["version"] == NEW and not j["latest"]["prerelease"], str(j.get("latest")))
-    app.post("/api/update/settings", {"prereleases": True})
-    time.sleep(10.2)
-    j = app.post("/api/update/check", token=None)[1]
+    put(update_prereleases=True)
+    j = app.post("/update/check")[1]
     check("mit Vorabversionen: neueste Vorabversion", j["latest"]["version"] == PRE and j["latest"]["prerelease"], str(j.get("latest")))
     check("Vorabversion hat passendes Paket (Punkte statt Bindestrich im deb-Namen)", j["latest"]["asset"] == DEB_PRE, str(j.get("latest")))
-    app.post("/api/update/settings", {"prereleases": False})
+    put(update_prereleases=False)
 
-    # --- Persistenz --------------------------------------------------------------------
-    app.post("/api/update/settings", {"repo": "Org/private", "token": "tok123", "auto": True})
-    app.stop()
-    app = App(tmp)
-    j = app.get("/api/update")[1]
+    # --- Persistenz in der Datenbank --------------------------------------------------------------
+    put(update_repo="Org/private", update_token="tok123", update_auto=True)
+    app.restart()
+    j = app.get("/update")[1]
     check("Einstellungen überleben den Neustart", j["repo"] == "Org/private" and j["token_set"] and j["auto"] is True, str(j))
-    app.post("/api/update/settings", {"auto": False, "repo": "Org/public", "token": ""})
+    put(update_auto=False, update_repo="Org/public", update_token="")
+
+    # --- Sperre: nur benachrichtigen --------------------------------------------------------------
+    put(update_notify_only=True)
+    j = app.get("/update")[1]
+    check("notify-only wird angezeigt, Installation nicht möglich", j["notify_only"] and not j["can_install"], str(j))
+    s, j = app.post("/update/install")
+    check("notify-only: Installation verweigert", s in (400, 403) and "Nur benachrichtigen" in j.get("error", ""), f"{s} {j}")
+    put(update_notify_only=False)
+
+    # --- Zusätzliche Zertifizierungsstelle ----------------------------------------------------------
+    s, j = put(update_ca_pem="kein zertifikat")
+    check("ungültiges PEM wird abgelehnt", s == 400, str(j)[:200])
+    s, j = put(update_ca_pem="-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+    check("kaputtes Zertifikat wird abgelehnt", s == 400, str(j)[:200])
     app.stop()
 
-    # --- Fehlerursache und Proxy ------------------------------------------------------------
-    app = App(tmp, extra=["--update-api", "http://127.0.0.1:9"])  # nichts hört auf Port 9
-    s, j = app.post("/api/update/check", token=None)
-    check("Fehler nennt die Ursache, nicht nur 'GitHub nicht erreichbar'", s == 502 and "GitHub nicht erreichbar" in j.get("error", "") and ("onnect" in j["error"] or "refused" in j["error"].lower()), str(j.get("error")))
-    check("Fehler enthält den Proxy-Hinweis", "Proxy" in j.get("error", ""), str(j.get("error")))
-    check("Fehler steht auch in der Statusanzeige", "Proxy" in (app.get("/api/update")[1]["last_error"] or ""))
+    # --- Fehlerursache -------------------------------------------------------------------------------
+    app = make(tmp, "b", api="http://127.0.0.1:9")                          # nichts hört auf Port 9
+    s, j = app.post("/update/check")
+    err = j.get("error", "")
+    check("Fehler nennt die Ursache, nicht nur 'GitHub nicht erreichbar'", s in (400, 502) and "GitHub nicht erreichbar" in err and ("onnect" in err or "refused" in err.lower()), err)
+    check("Fehler enthält den Proxy-Hinweis", "Proxy" in err, err)
+    check("Fehler steht auch in der Statusanzeige", "Proxy" in (app.get("/update")[1]["last_error"] or ""))
     app.stop()
 
-    # --- Zertifikatsfehler: gesendete Kette wird angezeigt --------------------------------
+    # --- Zertifikatsfehler: gesendete Kette wird angezeigt ---------------------------------------------
     certdir = tmp / "tls"
     certdir.mkdir(exist_ok=True)
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(certdir / "k.pem"),
-                    "-out", str(certdir / "c.pem"), "-days", "2", "-subj", "/CN=Mock Firewall CA",
-                    "-addext", "subjectAltName=IP:127.0.0.1"], check=True, capture_output=True)
-    tls_srv = subprocess.Popen([sys.executable, "-c", (
+    def ossl(*a):
+        subprocess.run(["openssl", *a], check=True, capture_output=True, cwd=certdir)
+    # Zertifizierungsstelle „Mock Firewall CA“ und ein davon ausgestelltes Serverzertifikat für 127.0.0.1
+    ossl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=Mock Firewall CA")
+    ossl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "k.pem", "-out", "leaf.csr", "-subj", "/CN=mock-server")
+    (certdir / "ext.cnf").write_text("subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
+    ossl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "c.pem", "-days", "2", "-extfile", "ext.cnf")
+    tls_srv = H.spawn([sys.executable, "-c", (
         "import http.server, ssl, sys\n"
         "class H(http.server.BaseHTTPRequestHandler):\n"
         "    def do_GET(self):\n"
@@ -292,94 +242,87 @@ def run(tmp):
         "c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(sys.argv[1], sys.argv[2])\n"
         "s = http.server.HTTPServer(('127.0.0.1', 9443), H); s.socket = c.wrap_socket(s.socket, server_side=True)\n"
         "s.serve_forever()\n"), str(certdir / "c.pem"), str(certdir / "k.pem")], stderr=subprocess.DEVNULL)
-    procs.append(tls_srv)
     time.sleep(0.8)
-    app = App(tmp, extra=["--update-api", "https://127.0.0.1:9443"])
-    s, j = app.post("/api/update/check", token=None)
+    app = make(tmp, "c", api="https://127.0.0.1:9443")
+    s, j = app.post("/update/check")
     err = j.get("error", "")
-    check("Zertifikatsfehler wird gemeldet", s == 502 and ("UnknownIssuer" in err or "ertificate" in err), err)
+    check("Zertifikatsfehler wird gemeldet", s in (400, 502) and ("UnknownIssuer" in err or "ertificate" in err), err)
     check("Fehler zeigt das vom Server gesendete Zertifikat", "Mock Firewall CA" in err and "127.0.0.1:9443" in err, err)
     check("Fehler nennt die möglichen Ursachen", "Stammzertifikat" in err and "Proxy" in err, err)
-    check("Zertifikatsfehler steht auch in der Statusanzeige", "Mock Firewall CA" in (app.get("/api/update")[1]["last_error"] or ""))
+    check("Zertifikatsfehler steht auch in der Statusanzeige", "Mock Firewall CA" in (app.get("/update")[1]["last_error"] or ""))
+    # … und mit der zusätzlichen Zertifizierungsstelle (PEM) im Web-Interface funktioniert es
+    pem = (certdir / "ca.pem").read_text()
+    s, j = app.post("/settings", {"settings": {"update_ca_pem": pem}})
+    check("zusätzliche Zertifizierungsstelle (PEM) wird gespeichert", s == 200 and app.get("/update")[1]["ca_count"] == 1, f"{s} {str(j)[:200]}")
+    s, j = app.post("/update/check")
+    check("mit der zusätzlichen Zertifizierungsstelle wird die TLS-Verbindung akzeptiert (Antwort ist kein Release, aber kein Zertifikatsfehler)",
+          "UnknownIssuer" not in j.get("error", "") and "Zertifikatskette" not in j.get("error", ""), str(j)[:300])
     app.stop()
     tls_srv.terminate()
 
-    proxy = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_proxy.py"), "9200", "", "github.invalid=127.0.0.1"])
-    proxy_auth = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_proxy.py"), "9201", "bob:geheim", "github.invalid=127.0.0.1"])
-    procs.extend([proxy, proxy_auth])
+    # --- Proxy ----------------------------------------------------------------------------------------------
+    proxy = H.spawn([sys.executable, str(ROOT / "tests" / "mock_proxy.py"), "9200", "", "github.invalid=127.0.0.1"])
+    H.spawn([sys.executable, str(ROOT / "tests" / "mock_proxy.py"), "9201", "bob:geheim", "github.invalid=127.0.0.1"])
     time.sleep(0.8)
-    shutil.rmtree(data, ignore_errors=True)
     api = "http://github.invalid:9100"
-    app = App(tmp, extra=["--update-api", api, "--update-repo", "Org/public"])
-    s, j = app.post("/api/update/check", token=None)
-    check("ohne Proxy ist der API-Name nicht erreichbar", s == 502, str(j.get("error")))
+    app = make(tmp, "d", api=api)
+    s, j = app.post("/update/check")
+    check("ohne Proxy ist der API-Name nicht erreichbar", s in (400, 502), str(j.get("error")))
     for bad in ["ftp://x:1", "http://", "http://a b:1", "x" * 400]:
-        check(f"ungültiger Proxy abgelehnt ({bad[:14]})", app.post("/api/update/settings", {"proxy": bad})[0] == 400)
-    s, j = app.post("/api/update/settings", {"proxy": "127.0.0.1:9200"})
-    check("Proxy ohne Schema wird als http:// übernommen", s == 200 and j["proxy"] == "http://127.0.0.1:9200" and not j["proxy_has_credentials"], str(j))
-    s, j = app.post("/api/update/check", token=None)
+        check(f"ungültiger Proxy abgelehnt ({bad[:14]})", app.post("/settings", {"settings": {"update_proxy": bad}})[0] == 400)
+    s, j = app.post("/settings", {"settings": {"update_proxy": "127.0.0.1:9200"}})
+    check("Proxy ohne Schema wird als http:// übernommen", s == 200 and j["secrets"]["update_proxy"] == "http://127.0.0.1:9200" and not j["secrets"]["update_proxy_has_credentials"], str(j.get("secrets")))
+    s, j = app.post("/update/check")
     check("Prüfung läuft über den Proxy", s == 200 and j["update_available"] is True, str(j.get("error")))
-    plog = http("GET", "http://127.0.0.1:9200/__log")[1]
+    plog = json.loads(H.request(9200, "GET", "/__log")[2])
     check("Proxy hat die API-Anfrage gesehen", any("github.invalid:9100/repos/Org/public/releases/latest" in u for u in plog), str(plog))
-    check("Proxy-Einstellung ohne Token ändern nicht möglich", app.post("/api/update/settings", {"proxy": ""}, token="falsch")[0] == 401)
-    app.stop()
-    app = App(tmp, extra=["--update-api", api])
-    check("Proxy bleibt nach dem Neustart gespeichert", app.get("/api/update")[1]["proxy"] == "http://127.0.0.1:9200")
-    # Proxy mit Anmeldung: Zugangsdaten werden nie angezeigt
-    s, j = app.post("/api/update/settings", {"proxy": "http://bob:geheim@127.0.0.1:9201"})
-    check("Proxy-Zugangsdaten werden in der Anzeige verborgen", s == 200 and "geheim" not in json.dumps(j) and j["proxy_has_credentials"] and j["proxy"] == "http://***@127.0.0.1:9201", str(j))
-    s, j = app.post("/api/update/check", token=None)
+    app.restart()
+    check("Proxy bleibt nach dem Neustart gespeichert", app.get("/update")[1]["proxy"] == "http://127.0.0.1:9200")
+    s, j = app.post("/settings", {"settings": {"update_proxy": "http://bob:geheim@127.0.0.1:9201"}})
+    sec = j["secrets"]
+    check("Proxy-Zugangsdaten werden in der Anzeige verborgen", s == 200 and "geheim" not in json.dumps(j) and sec["update_proxy_has_credentials"] and sec["update_proxy"] == "http://***@127.0.0.1:9201", str(sec))
+    check("Proxy-Zugangsdaten weder in /api/update noch in der Übersicht", "geheim" not in json.dumps(app.get("/update")[1]) + json.dumps(app.get("/overview")[1]))
+    s, j = app.post("/update/check")
     check("Proxy mit Anmeldung funktioniert", s == 200 and j["update_available"] is True, str(j.get("error")))
-    s, j = app.post("/api/update/settings", {"proxy": "http://bob:falsch@127.0.0.1:9201"})
-    s, j = app.post("/api/update/check", token=None)
-    check("falsche Proxy-Zugangsdaten werden gemeldet", s == 502 and "407" in j.get("error", ""), str(j.get("error")))
-    check("Zugangsdaten stehen nicht im Log", "geheim" not in (tmp / "app.log").read_text() and "falsch@" not in (tmp / "app.log").read_text())
-    s, j = app.post("/api/update/settings", {"proxy": ""})
-    check("Proxy zurücksetzen", s == 200 and j["proxy"] == "", str(j))
+    app.post("/settings", {"settings": {"update_proxy": "http://bob:falsch@127.0.0.1:9201"}})
+    s, j = app.post("/update/check")
+    check("falsche Proxy-Zugangsdaten werden gemeldet", s in (400, 502) and "407" in j.get("error", ""), str(j.get("error")))
+    time.sleep(6)
+    s, lg = app.get("/logs?level=3")
+    check("Zugangsdaten stehen nicht im Protokoll", s == 200 and lg["items"] and "geheim" not in json.dumps(lg) and "falsch@" not in json.dumps(lg))
+    check("Zugangsdaten stehen nicht im Klartext in der Datenbank", "geheim" not in app.sql("SELECT coalesce(string_agg(encode(data,'escape'),','),'') FROM secrets"))
+    s, j = app.post("/settings", {"settings": {"update_proxy": ""}})
+    check("Proxy zurücksetzen", s == 200 and j["secrets"]["update_proxy"] == "", str(j.get("secrets")))
     app.stop()
     # Umgebungs-Proxy (HTTP_PROXY) gilt standardmäßig; 'direct' ignoriert ihn
-    shutil.rmtree(data, ignore_errors=True)
-    env = {"HTTP_PROXY": "http://127.0.0.1:9200", "http_proxy": "http://127.0.0.1:9200"}
-    app = App(tmp, extra=["--update-api", api, "--update-repo", "Org/public"], env=env)
-    s, j = app.post("/api/update/check", token=None)
+    app = make(tmp, "e", api=api, env={"HTTP_PROXY": "http://127.0.0.1:9200", "http_proxy": "http://127.0.0.1:9200"})
+    s, j = app.post("/update/check")
     check("Umgebungs-Proxy wird standardmäßig verwendet", s == 200 and j["update_available"] is True, str(j.get("error")))
-    app.post("/api/update/settings", {"proxy": "direct"})
-    check("'direct' ignoriert den Umgebungs-Proxy", app.post("/api/update/check", token=None)[0] == 502)
+    app.post("/settings", {"settings": {"update_proxy": "direct"}})
+    check("'direct' ignoriert den Umgebungs-Proxy", app.post("/update/check")[0] in (400, 502))
     app.stop()
-    shutil.rmtree(data, ignore_errors=True)
-    app = App(tmp, token=None)
-    app.stop()
-    proxy.terminate(); proxy_auth.terminate()
+    proxy.terminate()
 
-    # --- Sperre und nur-anzeigen --------------------------------------------------------
-    app = App(tmp, extra=["--update-lock", "--update-notify-only"])
-    j = app.get("/api/update")[1]
-    check("update-lock und notify-only werden angezeigt", j["lock"] and j["notify_only"] and not j["can_install"], str(j))
-    check("gesperrt: Einstellungen nicht änderbar", app.post("/api/update/settings", {"repo": "A/b"})[0] == 403)
-    check("notify-only: Installation verweigert", app.post("/api/update/install")[0] == 403)
-    app.stop()
-
-    # --- Automatische Installation --------------------------------------------------------
-    shutil.rmtree(upd, ignore_errors=True)
-    (data / "settings.json").unlink(missing_ok=True)  # im Web-Interface gespeicherte Werte würden --update-auto überstimmen
-    app = App(tmp, extra=["--update-auto", "--update-check-hours", "1", "--update-first-check-secs", "1"])
-    end = time.time() + 15
+    # --- Automatische Installation -----------------------------------------------------------------------------
+    app = make(tmp, "f", settings={"update_auto": True, "update_check_hours": 1}, env={"WINCACHE_UPDATE_FIRST_CHECK_SECS": "1"})
+    upd = app.data / "updates"
+    end = time.time() + 20
     while time.time() < end and not (upd / "pending.deb").exists():
         time.sleep(0.3)
     check("Auto-Update lädt und übergibt das Paket", (upd / "pending.deb").exists())
     app.stop()
-    (upd / "pending.deb").unlink(missing_ok=True)
 
-    # --- Ohne Helfer keine Installation ----------------------------------------------------
-    (tmp / "helper").unlink()
-    app = App(tmp)
-    j = app.get("/api/update")[1]
+    # --- Ohne Helfer keine Installation -------------------------------------------------------------------------------
+    app = make(tmp, "g")
+    (tmp / "g" / "helper").unlink()
+    app.restart()
+    j = app.get("/update")[1]
     check("ohne Update-Helfer: nur Hinweis, keine Installation", j["can_install"] is False)
-    s, j = app.post("/api/update/install")
+    app.post("/update/check")
+    s, j = app.post("/update/install")
     check("Installation ohne Helfer wird abgelehnt", s == 400 and "nur mit" in j.get("error", ""), str(j))
-    check("dabei wird nichts geladen", not (upd / "pending.deb").exists())
+    check("dabei wird nichts geladen", not (app.data / "updates" / "pending.deb").exists())
     app.stop()
 
 
-if __name__ == "__main__":
-    main()
+main()

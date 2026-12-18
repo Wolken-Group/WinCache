@@ -5,8 +5,8 @@
 # als /var/lib/wincache/updates/pending.deb ab. Dieses Skript installiert es und meldet das
 # Ergebnis in /var/lib/wincache-update/result.txt (Format: <ok|fail> TAB <Version> TAB <Text>).
 #
-# Vertrauensmodell: Wer den Dienst steuern kann (Admin-Token des Web-Interfaces), kann damit ein
-# Paket als root installieren lassen. Siehe README, Abschnitt "Sicherheit".
+# Vertrauensmodell: Wer sich als Administrator am Web-Interface anmelden kann, kann damit ein
+# Paket (aus dem eingestellten GitHub-Repository) als root installieren lassen. Siehe README, Abschnitt "Sicherheit".
 set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 

@@ -6,8 +6,9 @@
 //! Windows: einmalige Aufgabe "WinCacheUpdate" (SYSTEM) startet den Inno-Setup-Installer.
 
 use crate::{
-    config::{Config, VERSION},
-    stats::now_secs,
+    config::VERSION,
+    metrics::now_secs,
+    settings::{Hub, Snapshot},
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
@@ -17,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{fs, io::AsyncWriteExt, sync::Mutex as AsyncMutex};
@@ -202,6 +203,7 @@ fn same_origin(a: &str, b: &str) -> bool {
 // Einstellungen
 // ---------------------------------------------------------------------------
 
+/// Wirksame Update-Einstellungen (kommen aus der Datenbank; im Web-Interface änderbar).
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub repo: String,
@@ -210,27 +212,25 @@ pub struct Settings {
     pub auto: bool,
     /// Leer = Einstellungen des Systems (HTTPS_PROXY u. a.), `direct` = ohne Proxy, sonst eine Proxy-URL.
     pub proxy: String,
+    /// Zusätzliche Zertifizierungsstellen (PEM), denen für Update-Abfragen vertraut wird
+    pub ca_pem: String,
+    pub notify_only: bool,
+    pub check_hours: u64,
 }
 
-/// Was im Web-Interface geändert wurde (settings.json im Datenverzeichnis); überschreibt die Konfiguration.
-#[derive(Serialize, Deserialize, Default, Debug)]
-struct Persisted {
-    repo: Option<String>,
-    token: Option<String>,
-    prereleases: Option<bool>,
-    auto: Option<bool>,
-    proxy: Option<String>,
-}
-
-#[derive(Deserialize, Default, Debug)]
-pub struct SettingsReq {
-    pub repo: Option<String>,
-    /// Leerer Text entfernt den Token.
-    pub token: Option<String>,
-    pub prereleases: Option<bool>,
-    pub auto: Option<bool>,
-    /// Leerer Text = Systemeinstellung, `direct` = ohne Proxy, sonst Proxy-URL (http://host:port).
-    pub proxy: Option<String>,
+impl Settings {
+    pub fn from_snapshot(sn: &Snapshot) -> Self {
+        Self {
+            repo: sn.s.update_repo.clone(),
+            token: sn.update_token.clone().filter(|t| !t.is_empty()),
+            prereleases: sn.s.update_prereleases,
+            auto: sn.s.update_auto,
+            proxy: sn.update_proxy.clone(),
+            ca_pem: sn.s.update_ca_pem.clone(),
+            notify_only: sn.s.update_notify_only,
+            check_hours: sn.s.update_check_hours,
+        }
+    }
 }
 
 /// Akzeptiert `Owner/Name` sowie `https://github.com/Owner/Name(.git)`.
@@ -303,7 +303,7 @@ pub fn mask_proxy(p: &str) -> (String, bool) {
     }
 }
 
-fn build_client(proxy: &str) -> Result<reqwest::Client> {
+fn build_client(proxy: &str, ca_pem: &str) -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60));
@@ -311,6 +311,21 @@ fn build_client(proxy: &str) -> Result<reqwest::Client> {
         "" => {}
         "direct" => b = b.no_proxy(),
         url => b = b.proxy(reqwest::Proxy::all(url).context("Proxy-Adresse nicht verwendbar")?),
+    }
+    if !ca_pem.trim().is_empty() {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let mut n = 0;
+        for der in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            let der =
+                der.map_err(|e| anyhow!("Zusätzliche Zertifizierungsstelle nicht lesbar: {e}"))?;
+            let cert = reqwest::Certificate::from_der(der.as_ref())
+                .context("Zusätzliche Zertifizierungsstelle nicht verwendbar")?;
+            b = b.add_root_certificate(cert);
+            n += 1;
+        }
+        if n == 0 {
+            bail!("Im Text der zusätzlichen Zertifizierungsstelle steht kein Zertifikat");
+        }
     }
     b.build()
         .context("HTTP-Client für Updates konnte nicht erstellt werden")
@@ -348,7 +363,7 @@ pub fn describe_error(e: &anyhow::Error) -> String {
     text
 }
 
-fn validate_token(t: &str) -> Result<()> {
+pub fn validate_token(t: &str) -> Result<()> {
     if t.len() > 255 || !t.chars().all(|c| c.is_ascii_graphic()) {
         bail!("Token enthält ungültige Zeichen");
     }
@@ -415,16 +430,12 @@ struct Found {
 }
 
 pub struct Updater {
+    source: Box<dyn Fn() -> Settings + Send + Sync>,
     api: String,
-    lock: bool,
-    notify_only: bool,
-    check_hours: u64,
     first_check_secs: u64,
     data_dir: PathBuf,
     /// Hier legt der root-Helfer (Linux) das Ergebnis der Installation ab.
     result_dir: PathBuf,
-    client: Mutex<reqwest::Client>,
-    settings: Mutex<Settings>,
     state: Mutex<State>,
     busy: AsyncMutex<()>,
 }
@@ -500,150 +511,57 @@ async fn run_cmd(args: &[String]) -> Result<()> {
 }
 
 impl Updater {
-    pub fn new(cfg: &Config) -> Result<Self> {
-        let proxy =
-            normalize_proxy(cfg.update_proxy.as_deref().unwrap_or("")).context("update-proxy")?;
-        let client = build_client(&proxy)?;
-        let base = Settings {
-            repo: cfg.update_repo.clone(),
-            token: cfg.update_token.clone().filter(|t| !t.is_empty()),
-            prereleases: cfg.update_prereleases,
-            auto: cfg.update_auto,
-            proxy,
+    /// Einstellungen kommen bei jedem Zugriff frisch aus der Datenbank-Sicht (Änderungen wirken sofort).
+    pub fn new(hub: Arc<Hub>, data_dir: PathBuf) -> Result<Self> {
+        Self::with_source(
+            Box::new(move || Settings::from_snapshot(&hub.get())),
+            data_dir,
+        )
+    }
+
+    pub fn with_source(
+        source: Box<dyn Fn() -> Settings + Send + Sync>,
+        data_dir: PathBuf,
+    ) -> Result<Self> {
+        let env_num = |k: &str, d: u64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(d)
         };
-        let u = Self {
-            api: cfg.update_api.trim_end_matches('/').to_string(),
-            lock: cfg.update_lock,
-            notify_only: cfg.update_notify_only,
-            check_hours: cfg.update_check_hours,
-            first_check_secs: cfg.update_first_check_secs,
-            data_dir: cfg.data_dir.clone(),
+        Ok(Self {
+            source,
+            // Nur für Tests: Adresse der GitHub-API
+            api: std::env::var("WINCACHE_UPDATE_API")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "https://api.github.com".into())
+                .trim_end_matches('/')
+                .to_string(),
+            first_check_secs: env_num("WINCACHE_UPDATE_FIRST_CHECK_SECS", 30),
+            data_dir,
             result_dir: std::env::var_os("WINCACHE_UPDATE_RESULT_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/var/lib/wincache-update")),
-            client: Mutex::new(client),
-            settings: Mutex::new(base),
             state: Mutex::default(),
             busy: AsyncMutex::new(()),
-        };
-        u.apply_persisted();
-        Ok(u)
-    }
-
-    fn settings_path(&self) -> PathBuf {
-        self.data_dir.join("settings.json")
+        })
     }
 
     fn updates_dir(&self) -> PathBuf {
         self.data_dir.join("updates")
     }
 
-    fn load_persisted(&self) -> Persisted {
-        std::fs::read(self.settings_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    }
-
-    fn apply_persisted(&self) {
-        let p = self.load_persisted();
-        let mut s = self.settings.lock().unwrap();
-        if let Some(r) = p.repo.as_deref().and_then(|r| normalize_repo(r).ok()) {
-            s.repo = r;
-        }
-        if let Some(t) = p.token {
-            s.token = Some(t).filter(|t| !t.is_empty());
-        }
-        if let Some(v) = p.prereleases {
-            s.prereleases = v;
-        }
-        if let Some(v) = p.auto {
-            s.auto = v;
-        }
-        if let Some(px) = p.proxy.as_deref().and_then(|x| normalize_proxy(x).ok()) {
-            if let Ok(c) = build_client(&px) {
-                *self.client.lock().unwrap() = c;
-                s.proxy = px;
-            }
-        }
-    }
-
-    fn save_persisted(&self, p: &Persisted) -> Result<()> {
-        std::fs::create_dir_all(&self.data_dir)?;
-        let tmp = self.data_dir.join("settings.json.tmp");
-        {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            use std::io::Write;
-            let mut f = opts.open(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(p)?)?;
-        }
-        std::fs::rename(&tmp, self.settings_path())?;
-        Ok(())
-    }
-
     pub fn settings(&self) -> Settings {
-        self.settings.lock().unwrap().clone()
+        (self.source)()
     }
 
-    pub fn locked(&self) -> bool {
-        self.lock
-    }
-
-    pub fn notify_only(&self) -> bool {
-        self.notify_only
-    }
-
-    /// Einstellungen aus dem Web-Interface übernehmen und speichern.
-    pub fn update_settings(&self, req: SettingsReq) -> Result<()> {
-        if self.lock {
-            bail!("Die Update-Einstellungen sind gesperrt (update-lock)");
-        }
-        let repo = req.repo.as_deref().map(normalize_repo).transpose()?;
-        let token = req.token.as_deref().map(str::trim);
-        if let Some(t) = token {
-            validate_token(t)?;
-        }
-        let proxy = req.proxy.as_deref().map(normalize_proxy).transpose()?;
-        let new_client = proxy.as_deref().map(build_client).transpose()?;
-
-        let mut p = self.load_persisted();
-        let mut s = self.settings.lock().unwrap();
-        if let Some(r) = repo {
-            p.repo = Some(r.clone());
-            s.repo = r;
-        }
-        if let Some(t) = token {
-            p.token = Some(t.to_string());
-            s.token = Some(t.to_string()).filter(|t| !t.is_empty());
-        }
-        if let Some(v) = req.prereleases {
-            p.prereleases = Some(v);
-            s.prereleases = v;
-        }
-        if let Some(v) = req.auto {
-            p.auto = Some(v);
-            s.auto = v;
-        }
-        if let (Some(px), Some(c)) = (proxy, new_client) {
-            p.proxy = Some(px.clone());
-            s.proxy = px;
-            *self.client.lock().unwrap() = c;
-        }
-        drop(s);
-        self.save_persisted(&p)
-            .context("Einstellungen konnten nicht gespeichert werden")?;
-
+    /// Nach geänderten Einstellungen: bisheriges Ergebnis verwerfen, damit die nächste Prüfung neu abfragt.
+    pub fn settings_changed(&self) {
         let mut st = self.state.lock().unwrap();
         st.latest = None;
         st.last_error = None;
         st.checked_at = 0;
-        Ok(())
     }
 
     pub fn can_apply(&self) -> bool {
@@ -659,13 +577,7 @@ impl Updater {
 
     fn get(&self, url: &str, s: &Settings, accept: &str) -> Result<reqwest::RequestBuilder> {
         // Pro Abfrage neu aufgebaut: ein inzwischen importiertes Zertifikat wirkt ohne Neustart
-        let client = match build_client(&s.proxy) {
-            Ok(c) => {
-                *self.client.lock().unwrap() = c.clone();
-                c
-            }
-            Err(_) => self.client.lock().unwrap().clone(),
-        };
+        let client = build_client(&s.proxy, &s.ca_pem)?;
         let mut rb = client
             .get(url)
             .header(reqwest::header::USER_AGENT, format!("wincache/{VERSION}"))
@@ -892,8 +804,8 @@ impl Updater {
 
     /// Neuestes Release laden, prüfen und zur Installation übergeben. Gibt eine Meldung zurück.
     pub async fn install(&self) -> Result<String> {
-        if self.notify_only {
-            bail!("Installation ist abgeschaltet (update-notify-only)");
+        if self.settings().notify_only {
+            bail!("Installation ist abgeschaltet (Einstellung „Nur benachrichtigen“)");
         }
         if !self.can_apply() {
             bail!("Automatische Installation gibt es nur mit dem .deb-Paket (Linux) bzw. dem Windows-Installer");
@@ -1057,37 +969,40 @@ impl Updater {
         }
     }
 
-    /// Regelmäßig nach Updates suchen, bei `auto` auch installieren.
+    /// Regelmäßig nach Updates suchen, bei `auto` auch installieren. Intervall und Schalter gelten live.
     pub async fn run_scheduler(self: std::sync::Arc<Self>) {
-        if self.check_hours == 0 {
-            return;
-        }
         tokio::time::sleep(Duration::from_secs(self.first_check_secs)).await;
+        let mut last_run = 0u64;
         loop {
-            match self.check(false).await {
-                Ok(()) => {
-                    let (auto, available) = {
-                        let auto = self.settings().auto;
-                        let st = self.state.lock().unwrap();
-                        let av = st
+            let s = self.settings();
+            let due = s.check_hours > 0
+                && now_secs().saturating_sub(last_run) >= s.check_hours.saturating_mul(3600);
+            if due {
+                last_run = now_secs();
+                match self.check(false).await {
+                    Ok(()) => {
+                        let available = self
+                            .state
+                            .lock()
+                            .unwrap()
                             .latest
                             .as_ref()
                             .is_some_and(|l| is_newer(&l.version, VERSION));
-                        (auto, av)
-                    };
-                    if auto && available && !self.notify_only && self.can_apply() {
-                        tracing::info!("Neue Version gefunden, installiere automatisch …");
-                        if let Err(e) = self.install().await {
-                            tracing::warn!(
-                                "Automatisches Update fehlgeschlagen: {}",
-                                describe_error(&e)
-                            );
+                        let s = self.settings();
+                        if s.auto && available && !s.notify_only && self.can_apply() {
+                            tracing::info!("Neue Version gefunden, installiere automatisch …");
+                            if let Err(e) = self.install().await {
+                                tracing::warn!(
+                                    "Automatisches Update fehlgeschlagen: {}",
+                                    describe_error(&e)
+                                );
+                            }
                         }
                     }
+                    Err(e) => tracing::warn!("Update-Prüfung: {}", describe_error(&e)),
                 }
-                Err(e) => tracing::warn!("Update-Prüfung: {}", describe_error(&e)),
             }
-            tokio::time::sleep(Duration::from_secs(self.check_hours.saturating_mul(3600))).await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
         }
     }
 
@@ -1117,10 +1032,10 @@ impl Updater {
             "proxy": mask_proxy(&s.proxy).0,
             "proxy_has_credentials": mask_proxy(&s.proxy).1,
             "api": self.api,
-            "lock": self.lock,
-            "notify_only": self.notify_only,
-            "check_hours": self.check_hours,
-            "can_install": !self.notify_only && self.can_apply(),
+            "notify_only": s.notify_only,
+            "check_hours": s.check_hours,
+            "ca_count": crate::settings::count_pem_certs(&s.ca_pem).unwrap_or(0),
+            "can_install": !s.notify_only && self.can_apply(),
             "package": match current_target() {
                 Some(Target::Deb(_)) => "deb",
                 Some(Target::Exe) => "exe",
@@ -1283,13 +1198,27 @@ mod tests {
         ));
     }
 
+    fn test_settings() -> Settings {
+        Settings {
+            repo: "Org/Repo".into(),
+            token: None,
+            prereleases: false,
+            auto: false,
+            proxy: String::new(),
+            ca_pem: String::new(),
+            notify_only: false,
+            check_hours: 6,
+        }
+    }
+
     fn test_updater(name: &str) -> (Updater, PathBuf) {
         let dir = std::env::temp_dir().join(format!("wincache-upd-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("updates")).unwrap();
-        let cfg =
-            <Config as clap::Parser>::parse_from(["wincache", "--data-dir", dir.to_str().unwrap()]);
-        (Updater::new(&cfg).unwrap(), dir)
+        (
+            Updater::with_source(Box::new(test_settings), dir.clone()).unwrap(),
+            dir,
+        )
     }
 
     #[tokio::test]
@@ -1371,62 +1300,48 @@ mod tests {
     }
 
     #[test]
-    fn settings_are_persisted_and_validated() {
-        let (u, dir) = test_updater("settings");
-        assert_eq!(u.settings().repo, crate::config::DEFAULT_UPDATE_REPO);
-        u.update_settings(SettingsReq {
-            repo: Some("Foo/Bar".into()),
-            token: Some(" abc123 ".into()),
-            prereleases: Some(true),
-            auto: None,
-            proxy: Some(" proxy.example:3128 ".into()),
-        })
-        .unwrap();
-        assert_eq!(u.settings().proxy, "http://proxy.example:3128");
+    fn settings_come_from_the_source_and_view_hides_secrets() {
+        let dir = std::env::temp_dir().join(format!("wincache-upd-{}-src", std::process::id()));
+        let cur = Arc::new(Mutex::new(test_settings()));
+        let c2 = cur.clone();
+        let u = Updater::with_source(Box::new(move || c2.lock().unwrap().clone()), dir).unwrap();
+        assert_eq!(u.settings().repo, "Org/Repo");
+        {
+            let mut c = cur.lock().unwrap();
+            c.repo = "Foo/Bar".into();
+            c.token = Some("abc123".into());
+            c.proxy = "http://u:geheim@px:1".into();
+            c.notify_only = true;
+        }
         let s = u.settings();
         assert_eq!(
-            (s.repo.as_str(), s.token.as_deref(), s.prereleases, s.auto),
-            ("Foo/Bar", Some("abc123"), true, false)
+            (s.repo.as_str(), s.token.as_deref()),
+            ("Foo/Bar", Some("abc123"))
         );
+        let v = u.view();
+        let txt = v.to_string();
+        assert!(!txt.contains("abc123") && !txt.contains("geheim"), "{txt}");
+        assert_eq!(v["token_set"], true);
+        assert_eq!(v["proxy"], "http://***@px:1");
+        assert_eq!(v["notify_only"], true);
+        assert_eq!(v["can_install"], false);
+    }
 
-        // ungültige Eingabe ändert nichts
-        assert!(u
-            .update_settings(SettingsReq {
-                repo: Some("../etc".into()),
-                ..Default::default()
-            })
-            .is_err());
-        assert_eq!(u.settings().repo, "Foo/Bar");
-
-        // neue Instanz liest die gespeicherten Werte; leerer Token entfernt ihn
-        let cfg =
-            <Config as clap::Parser>::parse_from(["wincache", "--data-dir", dir.to_str().unwrap()]);
-        let u2 = Updater::new(&cfg).unwrap();
-        assert_eq!(u2.settings().repo, "Foo/Bar");
-        assert_eq!(u2.settings().token.as_deref(), Some("abc123"));
-        u2.update_settings(SettingsReq {
-            token: Some(String::new()),
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(u2.settings().token.is_none());
-        assert!(!u2.view().to_string().contains("abc123"));
-
-        // gesperrt
-        let cfg = <Config as clap::Parser>::parse_from([
-            "wincache",
-            "--data-dir",
-            dir.to_str().unwrap(),
-            "--update-lock",
-        ]);
-        let locked = Updater::new(&cfg).unwrap();
-        assert!(locked
-            .update_settings(SettingsReq {
-                repo: Some("A/b".into()),
-                ..Default::default()
-            })
-            .is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn extra_roots_are_validated() {
+        assert!(build_client("", "").is_ok());
+        assert!(build_client("", "kein Zertifikat").is_err());
+        let l = crate::tls::generate_self_signed(&["ca.example".into()], 30).unwrap();
+        let mut pem = String::new();
+        for der in &l.chain {
+            use base64::Engine;
+            pem.push_str("-----BEGIN CERTIFICATE-----\n");
+            pem.push_str(&base64::engine::general_purpose::STANDARD.encode(der));
+            pem.push_str("\n-----END CERTIFICATE-----\n");
+        }
+        assert!(build_client("", &pem).is_ok());
+        assert!(build_client("direct", &pem).is_ok());
+        assert!(build_client("::kaputt", "").is_err());
     }
 
     #[test]

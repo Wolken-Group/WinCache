@@ -1,12 +1,78 @@
-use crate::stats::now_secs;
+use crate::metrics::now_secs;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::fs;
+
+/// Metadaten bleiben so lange im Speicher, bevor sie neu von der Platte gelesen werden
+const META_TTL: Duration = Duration::from_secs(60);
+const META_SHARDS: usize = 64;
+const META_SHARD_CAP: usize = 2048;
+/// Zugriffszeit (mtime der meta.json) höchstens so oft auffrischen
+const TOUCH_EVERY_SECS: u64 = 300;
+
+struct Entry {
+    meta: Arc<Meta>,
+    loaded: Instant,
+    touched: u64,
+}
+
+/// Zwischenspeicher für Objekt-Metadaten: spart bei Tausenden Clients das Lesen und Auswerten der meta.json je Anfrage.
+struct MetaCache {
+    shards: Vec<Mutex<HashMap<String, Entry>>>,
+}
+
+impl MetaCache {
+    fn new() -> Self {
+        Self {
+            shards: (0..META_SHARDS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
+        }
+    }
+
+    fn shard(&self, key: &str) -> &Mutex<HashMap<String, Entry>> {
+        let i = key
+            .get(..2)
+            .and_then(|h| usize::from_str_radix(h, 16).ok())
+            .unwrap_or(0);
+        &self.shards[i % META_SHARDS]
+    }
+
+    fn put(&self, key: &str, meta: Arc<Meta>, touched: u64) {
+        let mut sh = self.shard(key).lock().unwrap();
+        if sh.len() >= META_SHARD_CAP && !sh.contains_key(key) {
+            sh.retain(|_, e| e.loaded.elapsed() < META_TTL);
+            if sh.len() >= META_SHARD_CAP {
+                sh.clear();
+            }
+        }
+        sh.insert(
+            key.to_string(),
+            Entry {
+                meta,
+                loaded: Instant::now(),
+                touched,
+            },
+        );
+    }
+
+    fn remove(&self, key: &str) {
+        self.shard(key).lock().unwrap().remove(key);
+    }
+
+    fn clear(&self) {
+        for s in &self.shards {
+            s.lock().unwrap().clear();
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Meta {
@@ -56,6 +122,7 @@ pub struct ObjInfo {
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+    cache: Arc<MetaCache>,
 }
 
 fn secs(t: io::Result<SystemTime>) -> u64 {
@@ -82,7 +149,10 @@ fn walk(dir: &Path, f: &mut dyn FnMut(&Path, &std::fs::Metadata)) {
 
 impl Store {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            cache: Arc::new(MetaCache::new()),
+        }
     }
 
     pub fn objects_dir(&self) -> PathBuf {
@@ -115,9 +185,20 @@ impl Store {
             .unwrap_or(false)
     }
 
-    pub async fn load_meta(&self, key: &str) -> Option<Meta> {
+    /// Metadaten des Objekts (aus dem Speicher, höchstens eine Minute alt, sonst von der Platte).
+    pub async fn load_meta(&self, key: &str) -> Option<Arc<Meta>> {
+        let prev_touched = {
+            let sh = self.cache.shard(key).lock().unwrap();
+            match sh.get(key) {
+                Some(e) if e.loaded.elapsed() < META_TTL => return Some(e.meta.clone()),
+                Some(e) => e.touched,
+                None => 0,
+            }
+        };
         let bytes = fs::read(self.obj_dir(key).join("meta.json")).await.ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let meta: Arc<Meta> = Arc::new(serde_json::from_slice(&bytes).ok()?);
+        self.cache.put(key, meta.clone(), prev_touched);
+        Some(meta)
     }
 
     pub async fn save_meta(&self, key: &str, meta: &Meta) -> io::Result<()> {
@@ -125,26 +206,54 @@ impl Store {
         fs::create_dir_all(&dir).await?;
         let tmp = dir.join("meta.json.tmp");
         fs::write(&tmp, serde_json::to_vec(meta).map_err(io::Error::other)?).await?;
-        fs::rename(&tmp, dir.join("meta.json")).await
+        fs::rename(&tmp, dir.join("meta.json")).await?;
+        self.cache.put(key, Arc::new(meta.clone()), now_secs());
+        Ok(())
     }
 
     /// Entfernt nur die Metadaten; die Slices räumt der Sweeper später weg.
     pub async fn invalidate(&self, key: &str) {
+        self.cache.remove(key);
         let _ = fs::remove_file(self.obj_dir(key).join("meta.json")).await;
     }
 
-    /// Aktualisiert den Zugriffszeitpunkt (mtime von meta.json), höchstens alle 5 Minuten.
+    /// Objekt aus dem Speicher-Zwischenspeicher nehmen (nach dem Löschen auf der Platte)
+    pub fn forget(&self, key: &str) {
+        self.cache.remove(key);
+    }
+
+    /// Aktualisiert den Zugriffszeitpunkt (mtime von meta.json), höchstens alle 5 Minuten je Objekt.
     pub async fn touch(&self, key: &str) {
+        let due = {
+            let mut sh = self.cache.shard(key).lock().unwrap();
+            match sh.get_mut(key) {
+                Some(e) if now_secs().saturating_sub(e.touched) >= TOUCH_EVERY_SECS => {
+                    e.touched = now_secs();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !due {
+            return;
+        }
         let p = self.obj_dir(key).join("meta.json");
         let _ = tokio::task::spawn_blocking(move || {
-            let md = std::fs::metadata(&p).ok()?;
-            if md.modified().ok()?.elapsed().unwrap_or_default() > Duration::from_secs(300) {
-                let f = std::fs::OpenOptions::new().write(true).open(&p).ok()?;
-                f.set_modified(SystemTime::now()).ok()?;
-            }
+            let f = std::fs::OpenOptions::new().write(true).open(&p).ok()?;
+            f.set_modified(SystemTime::now()).ok()?;
             Some(())
         })
         .await;
+    }
+
+    /// Liegen alle Slices `first..=last` auf der Platte? (ein Aufruf für alle, statt eines je Slice)
+    pub async fn slices_present(&self, key: &str, gen: &str, first: u64, last: u64) -> bool {
+        let dir = self.obj_dir(key).join(gen);
+        tokio::task::spawn_blocking(move || {
+            (first..=last).all(|n| std::fs::metadata(dir.join(format!("s{n}"))).is_ok())
+        })
+        .await
+        .unwrap_or(false)
     }
 
     // ---- blockierende Verwaltungsfunktionen (in spawn_blocking aufrufen) ----
@@ -250,10 +359,12 @@ impl Store {
                 "ungültiger Schlüssel",
             ));
         }
+        self.cache.remove(key);
         std::fs::remove_dir_all(self.obj_dir(key))
     }
 
     pub fn clear(&self) -> io::Result<()> {
+        self.cache.clear();
         match std::fs::remove_dir_all(self.objects_dir()) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}

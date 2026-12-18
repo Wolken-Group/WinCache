@@ -24,6 +24,13 @@ Der Server
 
 Ist der Cache nicht erreichbar oder liefert einen Fehler, fällt der Client selbständig auf das Microsoft-CDN zurück.
 
+## Voraussetzungen
+
+- **PostgreSQL ab Version 14.** Alle Einstellungen, Statistiken und Protokolle liegen in einer PostgreSQL-Datenbank
+  (lokal oder auf einem anderen Server). Eine Konfigurationsdatei gibt es nicht.
+- Für die Anmeldung am Web-Interface: ein Active-Directory-Domänencontroller (LDAPS oder LDAP mit StartTLS).
+- Cache-Platte mit genug Platz (Standard 100 GiB, im Web-Interface einstellbar).
+
 ## Installation
 
 Pakete gibt es unter [Releases](https://github.com/Wolken-Group/WinCache/releases). Jedes Release enthält
@@ -32,100 +39,149 @@ Pakete gibt es unter [Releases](https://github.com/Wolken-Group/WinCache/release
 ### Linux (Debian, Ubuntu)
 
 ```
+sudo apt install postgresql          # falls noch kein PostgreSQL auf dem Rechner läuft
 sudo apt install ./wincache_<Version>_amd64.deb
 ```
 
-Das Paket legt den Benutzer `wincache` an, installiert und startet den systemd-Dienst `wincache` (Port 80 und 8080)
-und aktiviert den Update-Helfer (`wincache-update.path`).
+Das Paket legt den Benutzer `wincache` an, richtet – wenn auf demselben Rechner ein PostgreSQL läuft – die Datenbank und die
+Rolle `wincache` ein (Anmeldung über den Unix-Socket, kein Kennwort nötig), startet den systemd-Dienst `wincache`
+(Port 80 und 8080) und aktiviert den Update-Helfer (`wincache-update.path`).
+
+Liegt die Datenbank auf einem anderen Server (oder wurde keine gefunden), richtet man sie einmal von Hand ein; der Dienst
+startet erst danach:
+
+```
+sudo -u wincache env WINCACHE_DB_PASSWORD='…' wincache db-setup --host db.firma.example --database wincache --user wincache --sslmode require
+sudo systemctl restart wincache
+```
+
+`db-setup` prüft die Verbindung, legt das Schema an und speichert die Zugangsdaten **verschlüsselt** (AES-256-GCM,
+Schlüssel `secret.key`, beide nur für den Dienst lesbar) in `database.json`.
 
 | | |
 |---|---|
-| Konfiguration | `/etc/wincache/wincache.toml` (bleibt bei Updates erhalten) |
-| Daten, Cache, Admin-Token | `/var/lib/wincache` |
-| Admin-Token anzeigen | `sudo cat /var/lib/wincache/admin-token` |
-| Protokoll | `journalctl -u wincache` |
-| Neustart nach Änderungen | `sudo systemctl restart wincache` |
-| Deinstallieren | `sudo apt remove wincache` (behält Daten und Konfiguration), `sudo apt purge wincache` (löscht alles samt Cache) |
+| Daten, Cache, Zugangsdaten der Datenbank | `/var/lib/wincache` |
+| Protokoll | Web-Interface › Protokoll, außerdem `journalctl -u wincache` und `/var/lib/wincache/wincache.log` |
+| Neustart | im Web-Interface (Einstellungen › System) oder `sudo systemctl restart wincache` |
+| Deinstallieren | `sudo apt remove wincache` (behält Daten und Datenbank), `sudo apt purge wincache` (löscht alles samt Cache und lokaler Datenbank) |
 
 Liegt der Cache außerhalb von `/var/lib/wincache`, braucht der Dienst dort Schreibrechte:
 `sudo systemctl edit wincache` → `[Service]` / `ReadWritePaths=/pfad/zum/cache`.
 
 ### Windows
 
-`WinCache-Setup-<Version>.exe` als Administrator ausführen (stiller Modus: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`).
-Der Installer
+`WinCache-Setup-<Version>.exe` als Administrator ausführen. Der Installer
 
 - kopiert das Programm nach `C:\Program Files\WinCache`,
-- legt `C:\ProgramData\WinCache` an (Konfiguration `wincache.toml`, Admin-Token, Cache, Protokoll `wincache.log`)
-  und beschränkt den Zugriff auf SYSTEM und Administratoren,
-- richtet die Aufgabe **WinCache** in der Aufgabenplanung ein (beim Systemstart, als `SYSTEM`, Neustart nach Fehlern, keine Zeitbegrenzung),
+- fragt auf einer eigenen Seite die **PostgreSQL-Datenbank** ab (Server, Port, Datenbank, Benutzer, Kennwort, TLS-Modus), prüft
+  die Verbindung, legt das Schema an und speichert die Zugangsdaten verschlüsselt; die Datenbank selbst muss vorher existieren
+  (`CREATE DATABASE wincache`),
+- legt `C:\ProgramData\WinCache` an (Zugangsdaten, Cache, Protokoll `wincache.log`) und beschränkt den Zugriff auf SYSTEM und Administratoren,
+- richtet die Aufgabe **WinCache** in der Aufgabenplanung ein (beim Systemstart, als `SYSTEM`, Neustart nach Fehlern und nach
+  einem im Web-Interface angeforderten Neustart, keine Zeitbegrenzung),
 - öffnet auf Wunsch die Windows-Firewall für TCP 80 (Cache-Server) und TCP 8080 (Web-Interface) im Domänen- und Privatnetz.
 
-Admin-Token: `C:\ProgramData\WinCache\admin-token` (als Administrator lesen).
-Neustart nach Konfigurationsänderungen: `schtasks /End /TN WinCache` und `schtasks /Run /TN WinCache`.
-Port 80 darf nicht durch IIS o. Ä. belegt sein. Bei der Deinstallation fragt der Installer, ob Cache und Einstellungen
-gelöscht werden sollen (im stillen Modus bleiben sie erhalten).
+Stille Installation:
 
-## Konfiguration
-
-Einstellungen stehen in einer TOML-Datei (`--config <Datei>`; sonst `wincache.toml` im Datenverzeichnis bzw.
-`/etc/wincache/wincache.toml`, zuletzt im aktuellen Ordner). Die Schlüssel heißen wie die Optionen ohne `--`.
-Rangfolge: **Kommandozeile > Konfigurationsdatei > Umgebungsvariable > Standardwert.**
-
-```toml
-data-dir = "/var/lib/wincache"
-listen = "0.0.0.0:80"
-admin-listen = "0.0.0.0:8080"
-max-size-mb = 204800
-allow-host = ["example.com"]
-update-repo = "Wolken-Group/WinCache"
+```
+set WINCACHE_DB_PASSWORD=…
+WinCache-Setup-<Version>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DBHOST=db.firma.example /DBPORT=5432 /DBNAME=wincache /DBUSER=wincache /DBSSL=require
 ```
 
-| Option | Standard | Bedeutung |
-|---|---|---|
-| `--config` | – | Konfigurationsdatei |
-| `--listen` | `0.0.0.0:80` | Adresse des Cache-Servers (Clients erwarten Port 80) |
-| `--admin-listen` | `0.0.0.0:8080` | Adresse des Web-Interfaces |
-| `--no-admin` | – | Web-Interface abschalten |
-| `--admin-token` | – | Token für Änderungen; ohne Angabe wird beim ersten Start eines erzeugt (`<data-dir>/admin-token`) |
-| `--data-dir` | Windows `%ProgramData%\WinCache`, Linux `/var/lib/wincache` (sonst `./data`) | Einstellungen, Token, Updates |
-| `--cache-dir` | `<data-dir>/cache` | Speicherort des Caches |
-| `--log-file` | – (stderr) | Logdatei mit Rotation (5 MiB, 3 alte Dateien) |
-| `--max-size-mb` | `102400` | Maximale Cachegröße (MiB), danach wird verdrängt |
-| `--slice-kb` | `1024` | Größe der Teilstücke |
-| `--max-age-days` | `30` | Objekte werden nach dieser Zeit neu geladen |
-| `--allow-host` | – | Zusätzlich erlaubtes Host-Suffix (mehrfach möglich) |
-| `--bypass-host` | – | Host, der nur durchgereicht und nie gecacht wird (mehrfach möglich) |
-| `--upstream-scheme` | `http` | Protokoll zum Microsoft-Server (`http` oder `https`) |
-| `--sweep-secs` | `600` | Intervall für Aufräumen und Verdrängen |
-| `--update-repo` | `Wolken-Group/WinCache` | GitHub-Repository für Updates |
-| `--update-token` | – | GitHub-Token (private Repositories, höheres API-Limit) |
-| `--update-proxy` | – | Proxy für die Update-Abfrage (`http://Server:Port`, `direct` = ohne Proxy; leer = Systemeinstellung, `HTTPS_PROXY`). Auch im Web-Interface änderbar |
-| `--update-api` | `https://api.github.com` | API-Adresse (GitHub Enterprise) |
-| `--update-prereleases` | – | Auch Vorabversionen (Branch-Builds) anbieten |
-| `--update-auto` | – | Neue Versionen automatisch installieren |
-| `--update-check-hours` | `6` | Prüfintervall in Stunden (`0` = nie automatisch) |
-| `--update-lock` | – | Repository, Token und Optionen im Web-Interface sperren |
-| `--update-notify-only` | – | Updates nur anzeigen, nie installieren |
+Das Kennwort steht in `WINCACHE_DB_PASSWORD` oder in einer Datei (`/DBPASSWORDFILE=<Datei>`, erste Zeile). Bei einem Update
+(eingerichtete `database.json`) entfällt die Abfrage. Ohne Angaben im stillen Modus wird die Datenbank nicht eingerichtet und
+`wincache.exe db-setup` muss von Hand ausgeführt werden.
 
-Umgebungsvariablen tragen den Präfix `WINCACHE_` (z. B. `WINCACHE_LISTEN`, `WINCACHE_DATA_DIR`, `WINCACHE_UPDATE_TOKEN`).
-Proxys für den ausgehenden Verkehr werden über `HTTP_PROXY`/`HTTPS_PROXY` gelesen. Log-Stufe: `RUST_LOG=wincache=debug`.
+Port 80 darf nicht durch IIS o. Ä. belegt sein. Bei der Deinstallation fragt der Installer, ob Cache und Zugangsdaten gelöscht
+werden sollen (im stillen Modus bleiben sie erhalten). Die Datenbank selbst bleibt immer bestehen.
+
+## Ersteinrichtung (Einrichtungsmodus)
+
+Solange keine Anmeldung eingerichtet ist, ist das Web-Interface **nur auf dem Server selbst** erreichbar
+(`http://localhost:8080/`, mit Administratorrechten ohne Anmeldung; Zugriffe über einen anderen Namen oder von anderen Rechnern
+werden abgewiesen). Dort unter *Einstellungen › Web-Interface und Anmeldung* Domäne, Domänencontroller und Verbindungsart eintragen,
+„Verbindung testen“ und speichern. WinCache prüft die Verbindung vor dem Speichern, damit man sich nicht aussperrt. Danach
+verlangt das Web-Interface von jedem die Anmeldung mit dem Domänenkonto.
+
+## Anmeldung und Rollen
+
+Der Browser schickt Benutzername und Kennwort an den Server, der sich damit am Domänencontroller anmeldet (das prüft das Kennwort),
+Konto und Gruppen liest und eine Sitzung anlegt. Anmeldung als `name`, `name@firma.example` oder `FIRMA\name`.
+
+| Rolle | Wer | Darf |
+|---|---|---|
+| Administrator | Standard: *Domänen-Admins* und *Organisations-Admins*; oder die Konten und Gruppen in der Liste „Administratoren“ | alles, auch Einstellungen, Cache leeren, Updates installieren |
+| Betrachter | Konten und Gruppen in der Liste „Betrachter“ | Statistiken, Clients, Anfragen, Protokoll und Einstellungen ansehen, nichts ändern |
+
+Wer in keiner Liste steht, bekommt keinen Zugriff. Verbindungsart *signiert* = LDAP auf Port 389 mit StartTLS, *ldaps* = Port 636.
+Das Zertifikat des Domänencontrollers kann gegen den Zertifikatsspeicher des Servers geprüft werden (empfohlen, sobald das
+Domänen-Zertifikat dort vertraut wird; ab Werk aus, damit die Einrichtung auch mit selbstsignierten Zertifikaten gelingt).
+
+### Notausgänge
+
+Falls man sich ausgesperrt hat (falsche Domäne, Domänencontroller weg, unbrauchbares Zertifikat), gibt es Startparameter, die nur
+für den jeweiligen Lauf bzw. einmalig wirken. Sie brauchen Zugriff auf den Server, nicht auf das Web-Interface:
+
+| Parameter | Wirkung |
+|---|---|
+| `--reset-login` | löscht die Anmeldeeinstellungen und beendet sich; danach gilt wieder der Einrichtungsmodus |
+| `--admins 'FIRMA\name'` | das Konto bzw. die Gruppe ist in diesem Lauf zusätzlich Administrator (mehrfach möglich) |
+| `--no-https` | HTTPS (Web-Interface und HTTPS-Port des Caches) ist in diesem Lauf abgeschaltet |
+| `--admin-listen 127.0.0.1:8080` | Adresse des Web-Interfaces nur für diesen Lauf |
+
+Weitere Parameter: `--data-dir` (Datenverzeichnis), `--database-url postgresql://…` bzw. `WINCACHE_DATABASE_URL` (überschreibt die
+gespeicherten Zugangsdaten, z. B. in Containern) und `wincache db-setup` (siehe oben).
+
+## Einstellungen
+
+Alle Einstellungen werden ausschließlich im Web-Interface geändert, in PostgreSQL gespeichert und **ohne Neustart** übernommen
+(Ausnahme: ein neuer Cache-Ordner). Jede Änderung steht im Audit-Protokoll.
+
+| Bereich | Inhalt |
+|---|---|
+| Cache | Adresse des Cache-Servers (Standard `0.0.0.0:80`), Ordner, maximale Größe (Standard 100 GiB), Slice-Größe (1 MiB), Höchstalter (30 Tage), Aufräum-Intervall |
+| Zugriff | erlaubte Hosts (Allowlist), immer durchgereichte Hosts, Protokoll zum Microsoft-Server |
+| Leistung | gleichzeitige Verbindungen (4000), gleichzeitige Downloads vom Ursprung (128) |
+| Statistik | Umfang des Anfrageprotokolls (aus, nur Fehler, alles außer Treffer, alles) und Aufbewahrung (Anfragen 7, Minutenwerte 30, Details 90, Protokoll 30 Tage) |
+| Update | Repository, Token, Proxy, zusätzliche Zertifizierungsstelle, Prüfintervall, Vorabversionen, automatische Installation, „nur benachrichtigen“ |
+| Web-Interface und Anmeldung | Adresse (Standard `0.0.0.0:8080`), HTTPS, Domäne und Domänencontroller, Rollenlisten, Sitzungsdauer, Anmeldung nur über HTTPS |
+| HTTPS | Zertifikat hochladen oder selbst signieren, HTTPS für das Web-Interface, zusätzlicher HTTPS-Port für den Cache |
+| System | Neustart, Datenbank, Versionen |
 
 Standardmäßig erlaubt: `*.delivery.mp.microsoft.com`, `*.windowsupdate.com`, `*.officecdn.microsoft.com`,
 `*.officecdn.microsoft.com.edgesuite.net`, `*.cdn.office.net`, `*.static.microsoft`.
 Immer durchgereicht (veränderlicher Inhalt): `ctldl.windowsupdate.com`.
 
+Proxys für den ausgehenden Verkehr werden über `HTTP_PROXY`/`HTTPS_PROXY` gelesen (für die Update-Abfrage zusätzlich im Web-Interface
+einstellbar). Log-Stufe: `RUST_LOG=wincache=debug`.
+
 ## Web-Interface
 
-`http://<cache-server>:8080/`
+`http://<cache-server>:8080/` (bzw. `https://…`, siehe HTTPS). Hell/dunkel, auch auf dem Telefon bedienbar; jedes Diagramm hat eine
+Tabellenansicht.
 
-- **Übersicht:** eingesparter Internet-Traffic, Cache-Belegung, Trefferquote, laufende Downloads, Fehler,
-  Verlauf der letzten 24 Stunden (mit Tabellenansicht), Hinweise zur Client-Einrichtung mit Funktionstest
-- **Anfragen:** die letzten 300 Anfragen mit Client, Host, Pfad, Bereich und Ergebnis
+- **Übersicht:** eingesparter Internet-Traffic, Cache-Belegung, Trefferquote, aktuelle Raten, laufende Downloads, Fehler, Verlauf
+  (1 Stunde bis 30 Tage), Hinweise zur Client-Einrichtung
+- **Clients:** Anfragen, Trefferquote, ausgelieferte und eingesparte Datenmenge je Client (durchsuch- und sortierbar, auch bei Tausenden Clients)
+- **Quellen:** Hosts, Häufigkeit und Datenmengen, meistgeladene Objekte
 - **Cache-Inhalt:** Objekte durchsuchen, einzeln löschen, jetzt aufräumen, Cache leeren
-- **Einstellungen:** Updates (siehe unten) und die aktuelle Konfiguration (nur Anzeige)
+- **Anfragen:** live (letzte 300) und aus der Datenbank (Filter nach Client, Host, Pfad, Ergebnis, Zeitraum)
+- **Protokoll:** Meldungen und Audit-Protokoll (Anmeldungen, Änderungen) mit Suche
+- **Einstellungen:** siehe oben
 
-Änderungen (Löschen, Leeren, Aufräumen, Update installieren, Update-Einstellungen) verlangen den Admin-Token; die Seite fragt danach.
+Änderungen verlangen die Rolle Administrator, außerdem einen eigenen Header und die Prüfung des Ursprungs (Schutz vor Cross-Site-Anfragen).
+
+## HTTPS
+
+Unter *Einstellungen › HTTPS* lässt sich ein Zertifikat hochladen (PFX oder PEM) oder ein selbstsigniertes erzeugen. Es liegt in der
+Datenbank (der private Schlüssel verschlüsselt). Damit lassen sich
+
+- das **Web-Interface** über HTTPS ausliefern (Port bleibt derselbe: WinCache erkennt TLS-Verbindungen selbst; Klartext vom Server
+  selbst bleibt als Notweg möglich, Klartext von anderen Rechnern wird auf HTTPS umgeleitet),
+- ein zusätzlicher **HTTPS-Port des Cache-Servers** öffnen (z. B. `0.0.0.0:443`), parallel zu HTTP.
+
+Die Anmeldung kann auf HTTPS beschränkt werden. Das Cookie ist dann zusätzlich `Secure`. Delivery-Optimization-Clients nutzen
+den Cache-Port per HTTP; HTTPS dort ist für Sonderfälle gedacht.
 
 ## Updates über GitHub
 
@@ -133,12 +189,11 @@ WinCache prüft regelmäßig (Standard alle 6 Stunden) das neueste Release des k
 *Einstellungen → Updates* sind installierte und neueste Version, Release-Notizen und die Buttons **Jetzt prüfen** und
 **Update installieren** zu finden; ein Punkt am Reiter zeigt ein verfügbares Update.
 
-**Repository und Zugriff ändern:** unter *Repository und Zugriff ändern* lassen sich Repository (`Besitzer/Name` oder
-GitHub-URL), ein optionaler GitHub-Token, Vorabversionen und die automatische Installation einstellen. Diese Werte werden
-im Datenverzeichnis gespeichert (`settings.json`) und haben Vorrang vor der Konfigurationsdatei. Der Token wird nie
-angezeigt oder ausgeliefert und nur an den API-Host gesendet. Er ist nur für private Repositories oder ein höheres
-API-Limit nötig (Leserecht auf *Contents* genügt). Mit `update-lock = true` ist das Ändern gesperrt, mit
-`update-notify-only = true` wird nie installiert.
+**Repository und Zugriff ändern:** unter *Einstellungen › Update* lassen sich Repository (`Besitzer/Name` oder GitHub-URL), ein
+optionaler GitHub-Token, Proxy, eine zusätzliche Zertifizierungsstelle, Vorabversionen, die automatische Installation und
+„nur benachrichtigen“ (es wird nie installiert) einstellen. Token und Proxy werden verschlüsselt in der Datenbank gespeichert,
+nie angezeigt oder ausgeliefert, und der Token wird nur an den API-Host gesendet. Er ist nur für private Repositories oder ein
+höheres API-Limit nötig (Leserecht auf *Contents* genügt).
 
 **Ablauf einer Installation:**
 
@@ -159,27 +214,51 @@ eingebaute Mozilla-Stammzertifikate. Schlägt die Prüfung fehl, zeigt die Fehle
 tatsächlich sendet (Aussteller, Adresse der Verbindung), damit sich fehlende Stammzertifikate von einer Firewall oder einem Proxy
 mit eigenem Zertifikat unterscheiden lassen.
 
+**Zusätzliche Zertifizierungsstelle:** Fängt eine Firewall oder ein Proxy die Verbindung zu GitHub mit einem eigenen Zertifikat ab,
+lässt sich dessen Stammzertifikat (PEM) unter *Update* eintragen; es gilt nur für die Update-Abfrage.
+
 Ohne `.deb`-Installation (z. B. Start aus dem Quelltext) fehlt der Helfer: Updates werden dann nur angezeigt.
 Clients, die gerade vom Cache laden, setzen ihre Downloads nach dem kurzen Neustart per Range-Anfrage fort bzw. fallen auf das
 Microsoft-CDN zurück.
 
 ### Sicherheit
 
-- **Wer den Admin-Token hat, kann Software als root bzw. `SYSTEM` installieren lassen** (Repository ändern, Update auslösen).
-  Der Token liegt in einer nur für den Dienst/Administratoren lesbaren Datei. Das Web-Interface spricht **HTTP ohne TLS**:
-  Port 8080 per Firewall auf Administratoren beschränken, auf `127.0.0.1:8080` legen (`admin-listen`) und per SSH-Tunnel oder
-  TLS-Reverse-Proxy erreichen, oder die Installation mit `update-notify-only` abschalten.
+- **Wer Administrator ist, kann Software als root bzw. `SYSTEM` installieren lassen** (Repository ändern, Update auslösen). Die
+  Rolle ist deshalb auf Domänen-Admins begrenzt, sofern man keine eigene Liste einträgt. Das Web-Interface sollte per Firewall nur
+  Administratoren erreichbar sein und HTTPS nutzen; wer nur Zahlen sehen soll, wird Betrachter. Mit „nur benachrichtigen“ lässt sich die
+  Installation ganz abschalten.
+- Anmeldung: Kennwörter werden nie gespeichert oder protokolliert; nach dem Anmelden gilt ein zufälliges Sitzungstoken (Cookie `WCSitzung`: HttpOnly,
+  SameSite=Strict, bei HTTPS Secure; der Server behält nur dessen SHA-256-Wert). Sitzungen liegen im Speicher und enden nach
+  60 Minuten Ruhe bzw. 12 Stunden (einstellbar) und bei jedem Neustart. Nach 5 Fehlversuchen wird das Konto 5 Minuten gesperrt, je
+  Absender-Adresse gibt es zusätzlich ein Limit; das Verzeichnis entscheidet, wer angemeldet ist (zweite Anmeldung mit dem gefundenen DN).
+- Schreibende Anfragen brauchen einen eigenen Header und einen passenden Ursprung (Schutz vor Cross-Site-Anfragen). Die Seite
+  erlaubt weder Inline-Skripte noch fremde Quellen (Content-Security-Policy), und es gibt kein HSTS (bei selbstsignierten Zertifikaten
+  würde es Browser aussperren).
+- GitHub-Token, Update-Proxy, der private Schlüssel des HTTPS-Zertifikats und das Datenbank-Kennwort sind mit AES-256-GCM verschlüsselt; der Schlüssel
+  (`secret.key`) liegt im Datenverzeichnis, nur für den Dienst bzw. Administratoren lesbar. Ein Datenbank-Dump allein verrät sie nicht.
 - Die SHA-256-Prüfung schützt vor beschädigten oder unvollständigen Downloads. Sie schützt **nicht**, wenn das Repository oder
   das GitHub-Konto kompromittiert wird (Paket und Prüfsumme kämen dann vom Angreifer). Eine Signaturprüfung gibt es bisher nicht;
-  Download und API laufen über TLS.
-- Der GitHub-Token liegt im Klartext in `settings.json` bzw. der Konfigurationsdatei, jeweils nur für Dienst und Administratoren lesbar.
-  Ein Token mit minimalen Rechten (nur lesender Zugriff auf dieses Repository) verwenden.
+  Download und API laufen über TLS. Für den Token einen mit minimalen Rechten (nur lesend, nur dieses Repository) verwenden.
+
+## Leistung
+
+Ausgelegt für Netze mit rund 3000 Clients: asynchrone Ein-/Ausgabe, Verbindungslimit und große Listen-Warteschlange, ein einziger
+Download vom Ursprung je Slice, Statistik über einen begrenzten Puffer und gebündelte Schreibvorgänge in die Datenbank (alle 5 Sekunden), vorberechnete
+Stunden- und Tageswerte für die Auswertung, seitenweise Listen. Gemessen mit einem Release-Build auf einem Rechner mit nur 2 Kernen (der
+Last-Erzeuger lief auf demselben Rechner):
+
+- 3000 gleichzeitige Verbindungen, 60 000 Anfragen auf eine gecachte Datei in 7 s (rund 8 600 Anfragen/s, 860 MB/s), p95 unter 0,5 s, keine Fehler;
+- 3000 Clients fragen dasselbe neue Slice an: genau **eine** Anfrage zum Ursprung;
+- Web-Interface unter dieser Last: Übersicht 1–7 ms, Verlauf höchstens 100 ms, Clientliste höchstens 65 ms;
+- Speicherbedarf rund 400–500 MB bei 3000 Clients.
+
+Echte Netze mit anderer Hardware, Platte und Anbindung liefern andere Zahlen; die Messung zeigt, dass der Server selbst nicht der Engpass ist.
 
 ## Releases und Build
 
 `.github/workflows/build.yml` läuft bei jedem Push:
 
-1. Format, Clippy, Unit-Tests, Integrationstests (Linux) bzw. Unit-Tests (Windows),
+1. Format, Clippy, Unit-Tests, Integrationstests mit PostgreSQL (Linux) bzw. Unit-Tests (Windows),
 2. `.deb` (cargo-deb) und Windows-Installer (Inno Setup, `packaging/windows/wincache.iss`),
 3. Veröffentlichung als Release mit `SHA256SUMS`.
 
@@ -190,8 +269,9 @@ Version: `MAJOR.MINOR` aus `Cargo.toml`, dazu die laufende Build-Nummer als Patc
 | `main` | normales Release, wird von der Update-Funktion angeboten | `v0.1.57` |
 | andere | Vorabversion (nur mit *Vorabversionen* sichtbar); die ältesten werden bis auf 10 gelöscht | `v0.1.58-<branch>` |
 
-Pull Requests werden nur gebaut und getestet. Zusätzlich installieren zwei Testjobs die fertigen Pakete (deb mit systemd und
-Update-Helfer; Windows-Installer mit Aufgabenplanung und Update-Aufruf); ihre Ergebnisse sind sichtbar, blockieren das Release aber nicht.
+Pull Requests werden nur gebaut und getestet. Zusätzlich installieren zwei Testjobs die fertigen Pakete samt PostgreSQL (deb mit
+systemd, lokaler Datenbank und Update-Helfer; Windows-Installer mit Datenbank-Parametern, Aufgabenplanung, Neustart über das
+Web-Interface und Update-Aufruf); ihre Ergebnisse sind sichtbar, blockieren das Release aber nicht.
 
 Standardmäßig laufen die Jobs auf GitHub-gehosteten Runnern (`ubuntu-22.04`, `windows-latest`). Eigene Runner lassen sich über
 Repository-Variablen wählen: `RUNS_ON_LINUX` und `RUNS_ON_WINDOWS` (JSON, z. B. `["self-hosted","linux"]`). `KEEP_PRERELEASES`
@@ -199,7 +279,8 @@ Repository-Variablen wählen: `RUNS_ON_LINUX` und `RUNS_ON_WINDOWS` (JSON, z. B.
 
 ### Aus dem Quelltext bauen
 
-Voraussetzung: Rust ab 1.80 (<https://rustup.rs>); unter Windows zusätzlich die Visual-Studio-Build-Tools (C++).
+Voraussetzung: Rust ab 1.80 (<https://rustup.rs>); unter Windows zusätzlich die Visual-Studio-Build-Tools (C++). Zum Starten ein PostgreSQL ab 14:
+`wincache --data-dir ./data db-setup --host localhost --database wincache --user wincache`, danach `wincache --data-dir ./data --admin-listen 127.0.0.1:8080`.
 
 ```
 cargo build --release          # Ergebnis: target/release/wincache (bzw. wincache.exe)
@@ -225,41 +306,55 @@ erscheinen dort als Quelle „CacheHost“. Im Web-Interface erscheinen die Anfr
 
 ## Unterschiede zum Microsoft Connected Cache
 
-- Nur **HTTP**, kein TLS. Inhalte, die Microsoft nur per HTTPS ausliefert (z. B. Intune-Win32-Apps), gehen weiterhin direkt zum CDN.
+- Clients laden per **HTTP** vom Cache (optional zusätzlich ein HTTPS-Port). Inhalte, die Microsoft nur per HTTPS ausliefert (z. B. Intune-Win32-Apps), gehen weiterhin direkt zum CDN.
 - Keine Verwaltung im Azure-Portal, keine Registrierung beim Delivery-Optimization-Dienst: Clients werden per Richtlinie auf den Server gelenkt.
 - Kein Microsoft-Support. Ändern sich Hostnamen oder Anforderungen von Microsoft, muss die Allowlist angepasst werden.
-- Objekte werden nicht revalidiert, sondern gelten bis `--max-age-days` oder bis zur Verdrängung. Windows-Update-Inhalte sind unveränderlich; veränderliche Hosts gehören in die Bypass-Liste.
-- Verlauf (24 Stunden) und Anfragenliste liegen nur im Arbeitsspeicher. Die Zugriffszeit für die Verdrängung wird höchstens alle 5 Minuten aktualisiert.
+- Objekte werden nicht revalidiert, sondern gelten bis zum eingestellten Höchstalter oder bis zur Verdrängung. Windows-Update-Inhalte sind unveränderlich; veränderliche Hosts gehören in die Bypass-Liste. Die Zugriffszeit für die Verdrängung wird höchstens alle 5 Minuten aktualisiert.
 - Am Cache-Port gibt es keine Authentifizierung (wie beim Original); die Host-Allowlist verhindert, dass der Server als offener Proxy missbraucht wird.
-- **Noch nicht gegen einen echten Windows-Client getestet.** Das Anfrageformat (`cacheHostOrigin`) stammt aus der Microsoft-Dokumentation; getestet wurde gegen einen eigenen Test-Ursprungsserver.
+- Statistiken und Protokolle stehen in PostgreSQL und bleiben bei einem Neustart erhalten; fällt die Datenbank im Betrieb aus, läuft der Cache weiter und die Statistik wird zwischengepuffert, bis sie wieder da ist (der Puffer ist begrenzt, älterer Rückstand wird verworfen). Beim Start wartet WinCache bis zu 2 Minuten auf die Datenbank.
+- **Noch nicht gegen einen echten Windows-Client und kein echtes Active Directory getestet.** Das Anfrageformat (`cacheHostOrigin`) stammt aus der Microsoft-Dokumentation; getestet wurde gegen einen eigenen Test-Ursprungsserver und einen Nachbau des Active Directory (LDAPS und StartTLS).
 
 ## Tests
 
-`tests/run.sh` (Linux/macOS/WSL, benötigt Python 3) baut das Projekt, startet einen Range-fähigen Test-Ursprungsserver und
-den Cache und führt zwei Suiten aus:
+`tests/run.sh` (Linux/macOS/WSL, benötigt Python 3, `psql` und einen PostgreSQL-Server mit einem Benutzer, der Datenbanken anlegen darf;
+Verbindung über `WINCACHE_TEST_PG=postgresql://Benutzer:Kennwort@127.0.0.1:5432/postgres`) baut das Projekt und führt vier Suiten aus.
+Jede Testinstanz bekommt eine eigene Datenbank, die danach gelöscht wird; nur selbst gestartete Prozesse werden beendet.
 
 - `tests/test_cache.py`: Treffer und Nachladen, alle Range-Varianten, HEAD, parallele Downloads (Single-Flight), geändertes Ursprungsobjekt,
-  Ablehnung fremder Hosts, Durchreichen, Admin-API samt Token-Schutz.
+  Ablehnung fremder Hosts, Durchreichen, Web-API (Übersicht, Cache-Inhalt, Löschen, Schreibschutz), Einstellungen im laufenden Betrieb,
+  Statistik aus PostgreSQL.
+- `tests/test_auth.py` (gegen `tests/mock_ldap.py`, einen Nachbau des Active Directory): Einrichtungsmodus, Verbindungstest, Anmeldung per
+  LDAPS und StartTLS, Rollen, Sperre nach Fehlversuchen, Schreibschutz, Abmelden, Protokoll, Notausgänge `--admins` und `--reset-login`.
+- `tests/test_https.py`: Zertifikat erzeugen, HTTPS-Port des Caches, Web-Interface über HTTPS, Cookie-Flags, `--no-https`.
 - `tests/test_update.py` (gegen `tests/mock_github.py`): neue Version erkennen, falsche/fehlende Prüfsumme, öffentliches und privates
-  Repository mit Token (inkl. Weiterleitung), Token nur an den API-Host, Vorabversionen, Einstellungen ändern/sperren/speichern,
-  automatische Installation, Konfigurationsdatei, Token- und Logdatei.
+  Repository mit Token (inkl. Weiterleitung), Token nur an den API-Host, Vorabversionen, Einstellungen speichern, Proxy, zusätzliche
+  Zertifizierungsstelle, Zertifikatsfehler, automatische Installation.
 
-Zusätzlich: `cargo test` (Unit-Tests, u. a. Versionsvergleich, Konfigurationsdatei, Windows-Aufrufe des Updaters).
+Zusätzlich: `cargo test` (Unit-Tests, brauchen keine Datenbank).
 
 ## Aufbau
 
 ```
-src/main.rs      Start, Server-Schleifen
-src/config.rs    Parameter, Konfigurationsdatei, Allowlist
-src/setup.rs     Logdatei mit Rotation, Admin-Token-Datei
+src/main.rs      Start, db-setup, Notausgänge
+src/config.rs    Start-Parameter
+src/settings.rs  Einstellungen (PostgreSQL), Prüfung, Übernahme im laufenden Betrieb
+src/db.rs        Verbindungspool, Schema und Migrationen, verschlüsselte Zugangsdaten
+src/crypto.rs    Verschlüsselung der Geheimnisse (AES-256-GCM)
+src/server.rs    Listener (HTTP/HTTPS auf demselben Port, Verbindungslimit)
 src/proxy.rs     Anfragebehandlung, Slice-Cache, Single-Flight, Durchreichen
 src/store.rs     Ablage auf der Platte (Metadaten, Slices, Generationen)
-src/evict.rs     Aufräumen, Verdrängung, Minuten-Verlauf
-src/update.rs    Update über GitHub-Releases
+src/evict.rs     Aufräumen und Verdrängung
+src/metrics.rs   Zähler, Puffer, Auswertung in PostgreSQL
+src/statsq.rs    Abfragen für Verlauf, Clients, Quellen, Anfragen, Protokoll
+src/applog.rs    Protokoll in die Datenbank
+src/auth.rs      Anmeldung über Active Directory, Sitzungen, Rollen
+src/tls.rs       Zertifikate (Upload, selbstsigniert)
 src/admin.rs     Web-Interface und JSON-API
-src/stats.rs     Zähler, Anfragenliste, Verlauf
-web/index.html   Oberfläche (eine Datei, ohne externe Abhängigkeiten, im Programm eingebettet)
+src/update.rs    Update über GitHub-Releases
+src/certdiag.rs  Anzeige der Zertifikatskette bei TLS-Fehlern
+web/             Oberfläche (index.html, app.js, style.css; ohne externe Abhängigkeiten, im Programm eingebettet)
 packaging/       .deb (systemd, Update-Helfer, Maintainer-Skripte) und Windows (Inno Setup, Aufgabenplanung)
+tests/           Integrationstests und Mock-Server
 ```
 
 ---
