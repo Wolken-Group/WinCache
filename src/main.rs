@@ -23,12 +23,61 @@ use proxy::App;
 use std::{process::ExitCode, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-/// Beendigungscode bei einem im Web-Interface angeforderten Neustart: systemd (Restart=always) bzw. die
-/// Aufgabenplanung (bei Fehler neu starten) starten das Programm danach erneut.
+/// Beendigungscode bei einem im Web-Interface angeforderten Neustart: systemd (Restart=always) bzw. unter Windows
+/// der Überwacher (`--supervise`, von der Aufgabenplanung gestartet) starten das Programm danach erneut.
 const EXIT_RESTART: u8 = 75;
+
+/// Überwacher (`--supervise`): startet das Programm als Unterprozess und nach einem angeforderten Neustart (Code 75)
+/// sofort erneut, nach einem Absturz mit wachsender Wartezeit (10 s bis 5 min). Ein normales Ende (Code 0) beendet auch
+/// den Überwacher. Unter Windows nötig, weil die Aufgabenplanung nach einem Beenden mit Code 75 nicht zuverlässig neu startet.
+fn supervise() -> ExitCode {
+    use std::process::Command as Proc;
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("Fehler: Programmpfad unbekannt: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let args: Vec<_> = std::env::args_os()
+        .skip(1)
+        .filter(|a| a != "--supervise")
+        .collect();
+    let base = Duration::from_secs(10);
+    let mut wait = base;
+    loop {
+        let started = std::time::Instant::now();
+        match Proc::new(&exe).args(&args).status() {
+            Ok(s) if s.success() => return ExitCode::SUCCESS,
+            Ok(s) if s.code() == Some(i32::from(EXIT_RESTART)) => {
+                wait = base;
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            Ok(s) => eprintln!(
+                "WinCache wurde unerwartet beendet ({s}); neuer Start in {} s",
+                wait.as_secs()
+            ),
+            Err(e) => eprintln!(
+                "Fehler: WinCache konnte nicht gestartet werden: {e}; neuer Versuch in {} s",
+                wait.as_secs()
+            ),
+        }
+        std::thread::sleep(wait);
+        // Lief der Prozess länger als eine Minute, war es kein Startfehler: wieder mit kurzer Wartezeit beginnen
+        wait = if started.elapsed() > Duration::from_secs(60) {
+            base
+        } else {
+            (wait * 2).min(Duration::from_secs(300))
+        };
+    }
+}
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.supervise && cli.command.is_none() {
+        return supervise();
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .max_blocking_threads(512)

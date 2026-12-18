@@ -15,3 +15,4 @@ python3 -I tests/test_cache.py
 python3 -I tests/test_auth.py
 python3 -I tests/test_https.py
 python3 -I tests/test_update.py
+python3 -I tests/test_supervise.py

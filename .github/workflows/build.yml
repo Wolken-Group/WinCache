@@ -281,21 +281,25 @@ jobs:
           $acl = (Get-Acl 'C:\ProgramData\WinCache').Access | ForEach-Object { $_.IdentityReference.Value }
           Write-Host "ACL: $($acl -join ', ')"
           if ($acl -contains 'BUILTIN\Users') { throw 'Datenverzeichnis ist fuer Benutzer lesbar' }
-      - name: Neustart über das Web-Interface (Exitcode 75 muss die Aufgabe neu starten)
-        continue-on-error: true
+      - name: Neustart über das Web-Interface (der Überwacher muss das Programm neu starten)
         shell: pwsh
         run: |
-          $before = (Get-Process wincache -ErrorAction Stop).Id
+          function Get-Server { (Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess }
+          $before = Get-Server
+          $sup = @(Get-CimInstance Win32_Process -Filter "Name = 'wincache.exe'" | Where-Object { $_.CommandLine -like '*--supervise*' })
+          if ($sup.Count -ne 1) { throw "Überwacher läuft nicht (gefunden: $($sup.Count))" }
+          if (-not $before) { throw 'Web-Interface lauscht nicht' }
           Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/api/restart -Headers @{ 'X-WinCache' = '1' } -ContentType 'application/json' -Body '{}' | Out-Null
           $ok = $false
-          for ($i = 0; $i -lt 120 -and -not $ok; $i++) {
+          for ($i = 0; $i -lt 60 -and -not $ok; $i++) {
             Start-Sleep -Seconds 1
-            $p = Get-Process wincache -ErrorAction SilentlyContinue
-            if ($p -and $p.Id -ne $before) {
+            $now = Get-Server
+            if ($now -and $now -ne $before) {
               try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8080/healthz).StatusCode -eq 200 } catch { }
             }
           }
-          if (-not $ok) { throw 'WinCache wurde nach dem angeforderten Neustart nicht von der Aufgabenplanung neu gestartet' }
+          if (-not $ok) { throw 'WinCache wurde nach dem angeforderten Neustart nicht vom Überwacher neu gestartet' }
+          if (-not (Get-Process -Id $sup[0].ProcessId -ErrorAction SilentlyContinue)) { throw 'Überwacher wurde beendet' }
       - name: Update-Aufruf (Installer per einmaliger SYSTEM-Aufgabe, wie die App es tut)
         shell: pwsh
         run: |

@@ -59,6 +59,11 @@ pub struct Cli {
     #[arg(long)]
     pub reset_login: bool,
 
+    /// Überwacher: startet WinCache nach einem im Web-Interface angeforderten Neustart selbst neu und nach einem
+    /// Absturz mit Wartezeit wieder (für die Windows-Aufgabenplanung, die den Neustart nicht zuverlässig übernimmt)
+    #[arg(long, hide = true)]
+    pub supervise: bool,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }

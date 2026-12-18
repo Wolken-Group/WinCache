@@ -78,7 +78,7 @@ Liegt der Cache außerhalb von `/var/lib/wincache`, braucht der Dienst dort Schr
   (`CREATE DATABASE wincache`),
 - legt `C:\ProgramData\WinCache` an (Zugangsdaten, Cache, Protokoll `wincache.log`) und beschränkt den Zugriff auf SYSTEM und Administratoren,
 - richtet die Aufgabe **WinCache** in der Aufgabenplanung ein (beim Systemstart, als `SYSTEM`, Neustart nach Fehlern und nach
-  einem im Web-Interface angeforderten Neustart, keine Zeitbegrenzung),
+  einem im Web-Interface angeforderten Neustart durch einen kleinen Überwacher im Programm, keine Zeitbegrenzung),
 - öffnet auf Wunsch die Windows-Firewall für TCP 80 (Cache-Server) und TCP 8080 (Web-Interface) im Domänen- und Privatnetz.
 
 Stille Installation:

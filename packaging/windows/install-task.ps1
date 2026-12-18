@@ -2,8 +2,9 @@
 <#
 .SYNOPSIS
   Registriert die Aufgabe "WinCache" (Aufgabenplanung): Start beim Systemstart als SYSTEM,
-  Neustart nach Fehlern und nach einem im Web-Interface angeforderten Neustart (Beenden mit Code 75),
-  keine Zeitbegrenzung.
+  keine Zeitbegrenzung. Das Programm läuft mit --supervise: Der Überwacher startet es nach einem im Web-Interface
+  angeforderten Neustart (Beenden mit Code 75) sofort und nach Abstürzen mit Wartezeit neu. Zusätzlich startet die
+  Aufgabenplanung die Aufgabe nach Fehlern neu.
 #>
 param(
     [string]$InstallDir = $PSScriptRoot,
@@ -15,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 $exe = Join-Path $InstallDir 'wincache.exe'
 if (-not (Test-Path -LiteralPath $exe)) { throw "wincache.exe nicht gefunden: $exe" }
 
-$arguments = '--data-dir "{0}"' -f $DataDir
+$arguments = '--supervise --data-dir "{0}"' -f $DataDir
 $action    = New-ScheduledTaskAction -Execute $exe -Argument $arguments -WorkingDirectory $InstallDir
 $trigger   = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
