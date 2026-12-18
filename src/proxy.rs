@@ -176,11 +176,10 @@ impl App {
         // manipulierter Ursprung den Server auf interne Adressen umlenken), höchstens 5 Stück.
         let redirect_hub = hub.clone();
         let redirect = reqwest::redirect::Policy::custom(move |attempt| {
-            let allowed = attempt.url().host_str().is_some_and(|h| {
-                redirect_hub
-                    .get()
-                    .is_allowed(&h.to_ascii_lowercase())
-            });
+            let allowed = attempt
+                .url()
+                .host_str()
+                .is_some_and(|h| redirect_hub.get().is_allowed(&h.to_ascii_lowercase()));
             if attempt.previous().len() >= 5 {
                 attempt.error("zu viele Weiterleitungen")
             } else if allowed {
