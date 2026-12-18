@@ -16,3 +16,5 @@ python3 -I tests/test_auth.py
 python3 -I tests/test_https.py
 python3 -I tests/test_update.py
 python3 -I tests/test_supervise.py
+python3 -I tests/test_disk.py
+python3 -I tests/test_robust.py
