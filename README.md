@@ -1,8 +1,7 @@
 # WinCache
 
 Ein einfacher Caching-Server für Microsoft-Inhalte (Windows-Updates, Treiber, Store-Apps, Office-Updates, Edge),
-der sich für Windows-Clients wie ein Microsoft Connected Cache verhält – aber **ohne Azure-Abonnement, ohne
-Registrierung und ohne Lizenzbindung** läuft. Geschrieben in Rust, ein einzelnes Programm, mit eingebautem
+der sich für Windows-Clients wie ein Microsoft Connected Cache verhält. Geschrieben in Rust, ein einzelnes Programm, mit eingebautem
 Web-Interface und einer Update-Funktion über GitHub-Releases.
 
 ## So funktioniert es
