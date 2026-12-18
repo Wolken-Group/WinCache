@@ -357,6 +357,8 @@ packaging/       .deb (systemd, Update-Helfer, Maintainer-Skripte) und Windows (
 tests/           Integrationstests und Mock-Server
 ```
 
----
+## Lizenz
 
 Copyright © 2026 Phillip Steffenhagen | bit-Systemberatung
+
+Die Software ist **kostenlos nutzbar, auch kommerziell**, darf aber **nicht verkauft** werden. Verbindlich ist der Text in [`LICENSE`](LICENSE). Das ist keine Open-Source-Lizenz im Sinne der OSI, weil der Verkauf ausgeschlossen ist. PostgreSQL wird nicht mitgeliefert und steht unter eigener Lizenz.

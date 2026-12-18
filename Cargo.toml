@@ -69,5 +69,6 @@ assets = [
     ["packaging/debian/wincache-update.service", "usr/lib/systemd/system/wincache-update.service", "644"],
     ["packaging/debian/apply-update", "usr/lib/wincache/apply-update", "755"],
     ["packaging/debian/copyright", "usr/share/doc/wincache/copyright", "644"],
+    ["LICENSE", "usr/share/doc/wincache/LICENSE", "644"],
     ["README.md", "usr/share/doc/wincache/README.md", "644"],
 ]

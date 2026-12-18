@@ -1,0 +1,40 @@
+﻿WinCache – Lizenzbedingungen
+Copyright © 2026 Phillip Steffenhagen | bit-Systemberatung
+
+1. Nutzung
+Jede Person und jedes Unternehmen darf diese Software unentgeltlich nutzen, auch zu
+kommerziellen Zwecken, und sie auf beliebig vielen Geräten installieren.
+
+2. Weitergabe und Änderung
+Die Software darf unentgeltlich kopiert, verändert und weitergegeben werden. Dabei
+müssen der Copyright-Vermerk und diese Lizenzbedingungen erhalten bleiben und für die
+weitergegebene Fassung weiterhin gelten. Änderungen sind als solche zu kennzeichnen.
+
+3. Kein Verkauf
+Die Software darf weder ganz noch in Teilen, weder unverändert noch verändert,
+verkauft, vermietet oder sonst gegen Entgelt überlassen oder lizenziert werden. Das
+gilt auch für kostenpflichtige Produkte und Dienste, deren Wert ganz oder wesentlich
+auf der Software beruht. Ein Entgelt für eigene Dienstleistungen wie Installation,
+Einrichtung, Beratung oder Betreuung ist erlaubt, wenn die Software selbst dabei
+unentgeltlich bleibt.
+
+4. Erzeugte Auswertungen
+Die mit der Software erzeugten Statistiken, Auswertungen und Protokolle dürfen ohne
+Einschränkung verwendet werden.
+
+5. Bestandteile Dritter
+Die Software enthält Bibliotheken Dritter (Rust-Pakete), die unter eigenen, freizügigen
+Lizenzen stehen (überwiegend MIT und Apache-2.0). Für Programme, die sie nutzt, aber nicht
+mitliefert (z. B. PostgreSQL), gelten deren eigene Lizenzen. Sie werden durch diese
+Bedingungen nicht eingeschränkt. Microsoft und Windows sind Marken der Microsoft-Gruppe;
+WinCache ist kein Produkt von Microsoft und steht in keiner Verbindung zu Microsoft.
+
+6. Gewährleistung und Haftung
+Die Software wird unentgeltlich und ohne Gewähr bereitgestellt, insbesondere ohne
+Gewähr für die Verfügbarkeit des Caches sowie für die Richtigkeit und Vollständigkeit der
+erfassten Statistiken. Eine Haftung besteht, soweit gesetzlich zulässig, nur für Vorsatz
+und grobe Fahrlässigkeit. Die Haftung für Schäden aus der Verletzung des Lebens, des
+Körpers oder der Gesundheit sowie nach dem Produkthaftungsgesetz bleibt unberührt.
+
+7. Verstöße
+Wer gegen diese Bedingungen verstößt, verliert die damit eingeräumten Rechte.
