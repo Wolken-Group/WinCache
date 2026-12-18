@@ -305,7 +305,11 @@ impl App {
 
     /// Cache-Nutzung neu ermitteln (blockierend, in spawn_blocking aufrufen).
     pub fn refresh_usage(&self) {
-        let objs = self.store.scan();
+        self.set_usage(self.store.scan());
+    }
+
+    /// Cache-Nutzung aus einem bereits ermittelten Bestand übernehmen.
+    pub fn set_usage(&self, objs: Vec<ObjInfo>) {
         self.metrics
             .cache_bytes
             .store(objs.iter().map(|o| o.disk_bytes).sum(), Relaxed);

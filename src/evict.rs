@@ -6,15 +6,19 @@ use std::{sync::Arc, time::Duration};
 pub fn sweep(app: &App) -> SweepInfo {
     let snap = app.hub.get();
     let store = &app.store;
-    for o in store.scan() {
-        store.clean_object(&o);
+    // Ein einziger Durchlauf über die Platte: Aufräumen und Verdrängen rechnen mit den bereits ermittelten Größen.
+    let mut all = store.scan();
+    for o in &mut all {
+        let freed = store.clean_object(o);
+        o.disk_bytes = o.disk_bytes.saturating_sub(freed);
     }
-
-    let all = store.scan();
+    // Verzeichnisse ohne Metadaten, die gerade entfernt wurden, zählen nicht mehr mit
+    all.retain(|o| o.gen.is_some() || o.disk_bytes > 0);
     let mut total: u64 = all.iter().map(|o| o.disk_bytes).sum();
     let max = snap.s.max_bytes();
     let now = now_secs();
     let (mut n_evicted, mut b_evicted) = (0u64, 0u64);
+    let mut gone = std::collections::HashSet::new();
 
     if total > max {
         let target = max / 10 * 9;
@@ -29,6 +33,7 @@ pub fn sweep(app: &App) -> SweepInfo {
             }
             if std::fs::remove_dir_all(&o.dir).is_ok() {
                 store.forget(&o.key);
+                gone.insert(o.key.clone());
                 total = total.saturating_sub(o.disk_bytes);
                 n_evicted += 1;
                 b_evicted += o.disk_bytes;
@@ -40,7 +45,9 @@ pub fn sweep(app: &App) -> SweepInfo {
         );
     }
 
-    app.refresh_usage();
+    // Bestand ohne die verdrängten Objekte übernehmen, statt die Platte ein weiteres Mal abzusuchen
+    all.retain(|o| !gone.contains(&o.key));
+    app.set_usage(all);
     let info = SweepInfo {
         t: now,
         evicted_objects: n_evicted,

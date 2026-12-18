@@ -378,18 +378,19 @@ impl Store {
     }
 
     /// Entfernt veraltete Generationen und liegengebliebene .part-Dateien (älter als 1 h)
-    /// bzw. ganze Verzeichnisse ohne Metadaten.
-    pub fn clean_object(&self, o: &ObjInfo) {
+    /// bzw. ganze Verzeichnisse ohne Metadaten. Liefert die Zahl der freigegebenen Bytes.
+    pub fn clean_object(&self, o: &ObjInfo) -> u64 {
         let now = now_secs();
         let old = |t: u64| now.saturating_sub(t) > 3600;
+        let mut freed = 0u64;
         let Some(gen) = &o.gen else {
-            if old(o.newest) {
-                let _ = std::fs::remove_dir_all(&o.dir);
+            if old(o.newest) && std::fs::remove_dir_all(&o.dir).is_ok() {
+                freed = o.disk_bytes;
             }
-            return;
+            return freed;
         };
         let Ok(rd) = std::fs::read_dir(&o.dir) else {
-            return;
+            return 0;
         };
         for e in rd.flatten() {
             let Ok(md) = e.metadata() else { continue };
@@ -398,20 +399,26 @@ impl Store {
             }
             if e.file_name().to_string_lossy() != gen.as_str() {
                 let mut newest = secs(md.modified());
+                let mut bytes = 0u64;
                 walk(&e.path(), &mut |_, m| {
-                    newest = newest.max(secs(m.modified()))
+                    newest = newest.max(secs(m.modified()));
+                    bytes += m.len();
                 });
-                if old(newest) {
-                    let _ = std::fs::remove_dir_all(e.path());
+                if old(newest) && std::fs::remove_dir_all(e.path()).is_ok() {
+                    freed += bytes;
                 }
             } else {
                 walk(&e.path(), &mut |p, m| {
-                    if p.extension().is_some_and(|x| x == "part") && old(secs(m.modified())) {
-                        let _ = std::fs::remove_file(p);
+                    if p.extension().is_some_and(|x| x == "part")
+                        && old(secs(m.modified()))
+                        && std::fs::remove_file(p).is_ok()
+                    {
+                        freed += m.len();
                     }
                 });
             }
         }
+        freed
     }
 
     pub fn remove_object(&self, key: &str) -> io::Result<()> {
