@@ -107,7 +107,7 @@ jobs:
           ls -l target/debian
           dpkg-deb -I target/debian/*.deb
           dpkg-deb -c target/debian/*.deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: deb
           path: target/debian/wincache_*.deb
@@ -222,7 +222,7 @@ jobs:
             packaging\windows\wincache.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC fehlgeschlagen ($LASTEXITCODE)" }
           Get-ChildItem dist | Format-Table Name, Length
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: installer
           path: dist/WinCache-Setup-*.exe
