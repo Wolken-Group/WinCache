@@ -172,7 +172,25 @@ impl App {
         db_version: String,
     ) -> Result<Arc<Self>> {
         let snap = hub.get();
+        // Weiterleitungen des Ursprungs nur zu Hosts, die auch für Clients erlaubt sind (sonst könnte ein
+        // manipulierter Ursprung den Server auf interne Adressen umlenken), höchstens 5 Stück.
+        let redirect_hub = hub.clone();
+        let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+            let allowed = attempt.url().host_str().is_some_and(|h| {
+                redirect_hub
+                    .get()
+                    .is_allowed(&h.to_ascii_lowercase())
+            });
+            if attempt.previous().len() >= 5 {
+                attempt.error("zu viele Weiterleitungen")
+            } else if allowed {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
         let client = reqwest::Client::builder()
+            .redirect(redirect)
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(64)
