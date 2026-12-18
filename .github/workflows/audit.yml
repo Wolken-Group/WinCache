@@ -1,0 +1,27 @@
+name: Sicherheitsprüfung der Abhängigkeiten
+
+# Prüft Cargo.lock gegen die RustSec-Datenbank: bei Änderungen an den Abhängigkeiten und einmal pro Woche
+# (neue Schwachstellen werden auch ohne Codeänderung bekannt).
+on:
+  push:
+    branches: [main]
+    paths: ["Cargo.toml", "Cargo.lock", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["Cargo.toml", "Cargo.lock"]
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit --deny warnings

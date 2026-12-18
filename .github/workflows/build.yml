@@ -434,6 +434,7 @@ jobs:
       TAG: ${{ needs.version.outputs.tag }}
       VERSION: ${{ needs.version.outputs.version }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      KEEP_PRERELEASES: ${{ vars.KEEP_PRERELEASES || '10' }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -457,7 +458,8 @@ jobs:
       - name: Alte Branch-Vorabversionen aufräumen
         continue-on-error: true
         run: |
-          keep="${{ vars.KEEP_PRERELEASES || '10' }}"
+          keep="$KEEP_PRERELEASES"
+          case "$keep" in ''|*[!0-9]*) keep=10;; esac
           gh release list --repo "$GITHUB_REPOSITORY" --limit 300 --json tagName,isPrerelease,createdAt \
             --jq "[.[] | select(.isPrerelease)] | sort_by(.createdAt) | reverse | .[$keep:] | .[].tagName" |
           while read -r t; do
