@@ -4,7 +4,7 @@
 Aufruf: python3 -I tests/test_update.py   (Programm: WINCACHE_BIN, Datenbank: WINCACHE_TEST_PG)
 Alle Einstellungen laufen über die Web-API (Einrichtungsmodus, localhost); nur die Test-Umgebung nutzt Umgebungsvariablen.
 """
-import base64, hashlib, json, urllib.parse, pathlib, subprocess, sys, time
+import hashlib, json, os, urllib.parse, pathlib, subprocess, sys, time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import harness as H
@@ -125,9 +125,14 @@ def run(tmp):
     pub1 = (sd / "p1.pem").read_text()
     pub2 = (sd / "p2.pem").read_text()
     def sign_with(key):
-        (sd / "sums").write_bytes(H.request(9100, "GET", "/download/SHA256SUMS")[2])
-        ossl_sig("pkeyutl", "-sign", "-inkey", key, "-rawin", "-in", "sums", "-out", "sig")
-        return base64.b64encode((sd / "sig").read_bytes()).decode()
+        """Signiert die aktuelle SHA256SUMS des Mocks mit dem Release-Skript (Verfahren folgt dem Schlüssel)."""
+        dd = sd / "dist"
+        dd.mkdir(exist_ok=True)
+        (dd / "SHA256SUMS").write_bytes(H.request(9100, "GET", "/download/SHA256SUMS")[2])
+        (dd / "SHA256SUMS.sig").unlink(missing_ok=True)
+        env = dict(os.environ, UPDATE_SIGNING_KEY=(sd / key).read_text())
+        subprocess.run(["bash", str(ROOT / "packaging" / "sign-release.sh"), str(dd)], check=True, capture_output=True, env=env)
+        return (dd / "SHA256SUMS.sig").read_text().strip()
     def set_sig(v):
         H.request(9100, "GET", "/__set?sig=" + urllib.parse.quote(v, safe=""))
     s, j = put(update_pubkey_pem="kein schlüssel")
@@ -136,10 +141,14 @@ def run(tmp):
     ossl_sig("req", "-x509", "-key", "k3.pem", "-out", "c3.pem", "-subj", "/CN=x", "-days", "2")
     s, j = put(update_pubkey_pem=(sd / "c3.pem").read_text())
     check("Zertifikat statt Schlüssel wird abgelehnt", s == 400, str(j)[:200])
-    ossl_sig("genpkey", "-algorithm", "RSA", "-out", "rsa.pem")
-    ossl_sig("pkey", "-in", "rsa.pem", "-pubout", "-out", "rsap.pem")
-    s, j = put(update_pubkey_pem=(sd / "rsap.pem").read_text())
-    check("RSA-Schlüssel wird abgelehnt (nur Ed25519)", s == 400 and "Ed25519" in str(j), str(j)[:200])
+    ossl_sig("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:1024", "-out", "rsa1k.pem")
+    ossl_sig("pkey", "-in", "rsa1k.pem", "-pubout", "-out", "rsa1kp.pem")
+    s, j = put(update_pubkey_pem=(sd / "rsa1kp.pem").read_text())
+    check("zu kleiner RSA-Schlüssel wird abgelehnt", s == 400 and "RSA" in str(j), str(j)[:200])
+    ossl_sig("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:secp256k1", "-out", "k1c.pem")
+    ossl_sig("pkey", "-in", "k1c.pem", "-pubout", "-out", "k1cp.pem")
+    s, j = put(update_pubkey_pem=(sd / "k1cp.pem").read_text())
+    check("nicht unterstützte Kurve wird abgelehnt", s == 400 and "Kurve" in str(j), str(j)[:200])
     s, j = put(update_pubkey_pem=pub1)
     check("öffentlicher Ed25519-Schlüssel wird gespeichert", s == 200 and app.get("/update")[1]["signature_required"] is True, str(j)[:200])
     recheck(app)
@@ -168,6 +177,21 @@ def run(tmp):
     check("mit gültiger Signatur liegt das Paket bereit", (upd / "pending.deb").is_file())
     (upd / "pending.deb").unlink()
     (upd / "last.json").unlink(missing_ok=True)
+    # Verfahren folgt dem Schlüssel: RSA, ECDSA P-256 und P-384 (Signatur jeweils mit dem Release-Skript)
+    for name, gen in (("rsa", ["RSA", "-pkeyopt", "rsa_keygen_bits:2048"]), ("p256", ["EC", "-pkeyopt", "ec_paramgen_curve:P-256"]),
+                      ("p384", ["EC", "-pkeyopt", "ec_paramgen_curve:P-384"])):
+        ossl_sig("genpkey", "-algorithm", *gen, "-out", f"{name}.pem")
+        ossl_sig("pkey", "-in", f"{name}.pem", "-pubout", "-out", f"{name}p.pem")
+        put(update_pubkey_pem=(sd / f"{name}p.pem").read_text())
+        set_sig(sign_with(f"{name}.pem"))
+        s, j = app.post("/update/install")
+        check(f"{name}: gültige Signatur wird akzeptiert", s == 200 and j.get("ok") is True, str(j))
+        (upd / "pending.deb").unlink(missing_ok=True)
+        (upd / "last.json").unlink(missing_ok=True)
+        set_sig(sign_with("k2.pem"))
+        s, j = app.post("/update/install")
+        check(f"{name}: Signatur eines anderen Schlüssels wird abgelehnt", s == 400 and "Signatur" in j.get("error", ""), str(j))
+        check(f"{name}: nach Ablehnung liegt kein Paket bereit", not (upd / "pending.deb").exists())
     s, j = put(update_pubkey_pem="")
     check("Schlüssel lässt sich wieder entfernen", s == 200 and app.get("/update")[1]["signature_required"] is False, str(j)[:200])
     set_sig("")

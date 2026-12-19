@@ -70,7 +70,7 @@ pub struct Settings {
     pub update_notify_only: bool,
     /// Zusätzliche vertrauenswürdige Zertifizierungsstellen (PEM) für die Update-Abfrage
     pub update_ca_pem: String,
-    /// Öffentlicher Ed25519-Schlüssel (PEM) zur Signaturprüfung von Updates; leer = keine Prüfung
+    /// Öffentlicher Schlüssel (PEM, Ed25519/RSA/ECDSA) zur Signaturprüfung von Updates; leer = keine Prüfung
     pub update_pubkey_pem: String,
     // --- Web-Interface ------------------------------------------------------------
     pub admin_listen: String,

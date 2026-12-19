@@ -449,7 +449,7 @@ jobs:
           sha256sum wincache_*.deb WinCache-Setup-*.exe > SHA256SUMS
           cat SHA256SUMS
       - name: Prüfsummen signieren (optional)
-        # Ohne Secret UPDATE_SIGNING_KEY (Ed25519, privater Schlüssel als PEM) wird nicht signiert; der Build bricht dann nicht ab.
+        # Ohne Secret UPDATE_SIGNING_KEY (privater Schlüssel als PEM: Ed25519, RSA oder ECDSA) wird nicht signiert; der Build bricht dann nicht ab.
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: bash packaging/sign-release.sh dist

@@ -2,7 +2,7 @@
 //!
 //! Ablauf: neuestes Release abfragen → passendes Paket wählen (.deb bzw. Windows-Installer) →
 //! SHA-256 gegen die veröffentlichte `SHA256SUMS` prüfen → Paket übergeben.
-//! Ist im Web-Interface ein öffentlicher Ed25519-Schlüssel hinterlegt, muss zusätzlich die abgetrennte
+//! Ist im Web-Interface ein öffentlicher Schlüssel (Ed25519, RSA oder ECDSA) hinterlegt, muss zusätzlich die abgetrennte
 //! Signatur `SHA256SUMS.sig` über die `SHA256SUMS` stimmen; sonst wird das Update abgelehnt.
 //! Linux: Datei `<data-dir>/updates/pending.deb`, ein root-Dienst (systemd path unit) installiert sie.
 //! Windows: die vom Installer angelegte Aufgabe "WinCacheUpdate" (SYSTEM, nur auf Anforderung) startet den Inno-Setup-Installer;
@@ -218,7 +218,7 @@ pub struct Settings {
     pub proxy: String,
     /// Zusätzliche Zertifizierungsstellen (PEM), denen für Update-Abfragen vertraut wird
     pub ca_pem: String,
-    /// Öffentlicher Ed25519-Schlüssel (PEM) zur Signaturprüfung; leer = keine Prüfung
+    /// Öffentlicher Schlüssel (PEM) zur Signaturprüfung; leer = keine Prüfung
     pub pubkey_pem: String,
     pub notify_only: bool,
     pub check_hours: u64,
@@ -241,19 +241,48 @@ impl Settings {
 }
 
 // ---------------------------------------------------------------------------
-// Signaturprüfung (Ed25519)
+// Signaturprüfung (Verfahren folgt der Art des hinterlegten Schlüssels)
 // ---------------------------------------------------------------------------
 
 /// Name der abgetrennten Signatur im Release (Signatur über die Datei `SHA256SUMS`).
 pub const SIG_ASSET: &str = "SHA256SUMS.sig";
 
-/// DER-Präfix einer SubjectPublicKeyInfo für Ed25519 (danach folgen die 32 Schlüsselbytes).
-const ED25519_SPKI_PREFIX: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
+/// Schlüsselart des hinterlegten öffentlichen Schlüssels; das Signaturverfahren ergibt sich daraus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyKind {
+    Ed25519,
+    /// RSA, PKCS#1 v1.5 mit SHA-256 (mindestens 2048 Bit)
+    Rsa,
+    /// ECDSA P-256 mit SHA-256 (DER-Signatur)
+    EcP256,
+    /// ECDSA P-384 mit SHA-384 (DER-Signatur)
+    EcP384,
+}
 
-/// Liest einen öffentlichen Ed25519-Schlüssel (`-----BEGIN PUBLIC KEY-----`) und gibt die 32 Schlüsselbytes zurück.
-pub fn parse_pubkey(pem: &str) -> Result<[u8; 32]> {
+impl KeyKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyKind::Ed25519 => "Ed25519",
+            KeyKind::Rsa => "RSA (PKCS#1 v1.5, SHA-256)",
+            KeyKind::EcP256 => "ECDSA P-256 (SHA-256)",
+            KeyKind::EcP384 => "ECDSA P-384 (SHA-384)",
+        }
+    }
+
+    fn algorithm(self) -> &'static dyn ring::signature::VerificationAlgorithm {
+        match self {
+            KeyKind::Ed25519 => &ring::signature::ED25519,
+            KeyKind::Rsa => &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            KeyKind::EcP256 => &ring::signature::ECDSA_P256_SHA256_ASN1,
+            KeyKind::EcP384 => &ring::signature::ECDSA_P384_SHA384_ASN1,
+        }
+    }
+}
+
+/// Liest einen öffentlichen Schlüssel (`BEGIN PUBLIC KEY`, auch `BEGIN RSA PUBLIC KEY`) beliebiger gängiger Art
+/// (Ed25519, RSA, ECDSA P-256/P-384) und gibt Art und Schlüsselbytes zurück.
+pub fn parse_pubkey(pem: &str) -> Result<(KeyKind, Vec<u8>)> {
+    use x509_parser::{oid_registry, prelude::FromDer, x509::SubjectPublicKeyInfo};
     let mut it = x509_parser::pem::Pem::iter_from_buffer(pem.as_bytes());
     let p = it
         .next()
@@ -262,39 +291,79 @@ pub fn parse_pubkey(pem: &str) -> Result<[u8; 32]> {
     if it.next().is_some() {
         bail!("Es darf nur ein öffentlicher Schlüssel hinterlegt werden");
     }
-    if p.label != "PUBLIC KEY" {
-        bail!(
-            "Erwartet wird ein öffentlicher Schlüssel (BEGIN PUBLIC KEY), gefunden: {}",
-            p.label
-        );
+    match p.label.as_str() {
+        "RSA PUBLIC KEY" => {
+            check_rsa_size(&p.contents)?;
+            return Ok((KeyKind::Rsa, p.contents));
+        }
+        "PUBLIC KEY" => {}
+        other => {
+            bail!("Erwartet wird ein öffentlicher Schlüssel (BEGIN PUBLIC KEY), gefunden: {other}")
+        }
     }
-    let der = &p.contents;
-    if der.len() != 44 || der[..12] != ED25519_SPKI_PREFIX {
-        bail!("Kein Ed25519-Schlüssel (erzeugen z. B. mit: openssl genpkey -algorithm ed25519)");
+    let (rest, spki) = SubjectPublicKeyInfo::from_der(&p.contents)
+        .map_err(|_| anyhow!("Öffentlicher Schlüssel nicht lesbar"))?;
+    if !rest.is_empty() {
+        bail!("Öffentlicher Schlüssel nicht lesbar (Daten nach dem Schlüssel)");
     }
-    let mut k = [0u8; 32];
-    k.copy_from_slice(&der[12..]);
-    Ok(k)
+    let oid = &spki.algorithm.algorithm;
+    let key = spki.subject_public_key.data.to_vec();
+    if *oid == oid_registry::OID_SIG_ED25519 {
+        if key.len() != 32 {
+            bail!("Ed25519-Schlüssel hat die falsche Länge");
+        }
+        Ok((KeyKind::Ed25519, key))
+    } else if *oid == oid_registry::OID_PKCS1_RSAENCRYPTION {
+        check_rsa_size(&key)?;
+        Ok((KeyKind::Rsa, key))
+    } else if *oid == oid_registry::OID_KEY_TYPE_EC_PUBLIC_KEY {
+        let curve = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|p| p.as_oid().ok())
+            .ok_or_else(|| anyhow!("ECDSA-Schlüssel ohne benannte Kurve"))?;
+        if curve == oid_registry::OID_EC_P256 {
+            Ok((KeyKind::EcP256, key))
+        } else if curve == oid_registry::OID_NIST_EC_P384 {
+            Ok((KeyKind::EcP384, key))
+        } else {
+            bail!("Nicht unterstützte ECDSA-Kurve (unterstützt: P-256, P-384)")
+        }
+    } else {
+        bail!("Nicht unterstützte Schlüsselart (unterstützt: Ed25519, RSA ab 2048 Bit, ECDSA P-256/P-384)")
+    }
 }
 
-/// Prüft die Signatur (64 Rohbytes oder deren Base64-Text) über `data`.
+fn check_rsa_size(pkcs1: &[u8]) -> Result<()> {
+    // Grobe Prüfung: ring lehnt zu kleine/zu große Schlüssel beim Prüfen ab; hier nur offensichtlich Unbrauchbares
+    if pkcs1.len() < 256 + 10 {
+        bail!("RSA-Schlüssel zu klein (mindestens 2048 Bit)");
+    }
+    if pkcs1.first() != Some(&0x30) {
+        bail!("RSA-Schlüssel nicht lesbar");
+    }
+    Ok(())
+}
+
+/// Prüft die Signatur über `data`. Das Verfahren folgt der Art des Schlüssels; die Signatur darf roh oder als Base64-Text vorliegen.
 pub fn verify_signature(pubkey_pem: &str, data: &[u8], sig: &[u8]) -> Result<()> {
     use base64::Engine;
-    let key = parse_pubkey(pubkey_pem)?;
-    let raw: Vec<u8> = if sig.len() == 64 {
-        sig.to_vec()
+    let (kind, key) = parse_pubkey(pubkey_pem)?;
+    let mut candidates: Vec<Vec<u8>> = vec![sig.to_vec()];
+    let text: String = String::from_utf8_lossy(sig)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if let Ok(d) = base64::engine::general_purpose::STANDARD.decode(text.as_bytes()) {
+        candidates.push(d);
+    }
+    let pk = ring::signature::UnparsedPublicKey::new(kind.algorithm(), key);
+    if candidates.iter().any(|c| pk.verify(data, c).is_ok()) {
+        Ok(())
     } else {
-        let text: String = String::from_utf8_lossy(sig)
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        base64::engine::general_purpose::STANDARD
-            .decode(text.as_bytes())
-            .map_err(|_| anyhow!("Signaturdatei nicht lesbar"))?
-    };
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
-        .verify(data, &raw)
-        .map_err(|_| anyhow!("Signatur ungültig"))
+        Err(anyhow!("Signatur ungültig"))
+    }
 }
 
 /// Akzeptiert `Owner/Name` sowie `https://github.com/Owner/Name(.git)`.
@@ -1110,6 +1179,7 @@ impl Updater {
             "notify_only": s.notify_only,
             "check_hours": s.check_hours,
             "signature_required": !s.pubkey_pem.trim().is_empty(),
+            "signature_method": parse_pubkey(&s.pubkey_pem).ok().map(|(k, _)| k.name()),
             "ca_count": crate::settings::count_pem_certs(&s.ca_pem).unwrap_or(0),
             "can_install": !s.notify_only && self.can_apply(),
             "package": match current_target() {
@@ -1258,6 +1328,16 @@ mod tests {
     const TEST_SIG_B64: &str =
         "hmd+j3t2yc7AVH0XzPS/ziMKJ68a/TUxz78sO5N+Gse/Wi8sZ1NVloXkfHrwmeQf8VNUgZewh+LGa3xth8VECQ==";
 
+    const RSA_PUB: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA9VgdATQIZ/K8fNkr3WRM\nMWg1CbTJpMetmWoahxCDlGMFl3Uuhr/UORHfsNaCGmeYh5vrwxJNQaJWGZHpG8LO\n6FNEDQzdvmhIelrawWk9VkBxk+HswiwbR9ae7dSpXKp0pRvHdEKpIQyYovlgsmpg\noL5xhcKtF6Bn+Eiq9a0HNTKdDdN90OlEN+d0tl/eNHgQG5SK7W9ADVtJUUJxym8y\nEnXugCNNxXpqlEiyuBOeok3fWQSjDxo4kg4NaWGjebtUtwKiwt1Fpi1/6kRYN1a7\n06KkpCtmHWtYLroQx0FFI8B3YduIN1kEfKNrZjLzYpi5sN/UYop/IYKb1qKW/cCu\nzQIDAQAB\n-----END PUBLIC KEY-----\n";
+    const RSA1_PUB: &str = "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEA9VgdATQIZ/K8fNkr3WRMMWg1CbTJpMetmWoahxCDlGMFl3Uuhr/U\nORHfsNaCGmeYh5vrwxJNQaJWGZHpG8LO6FNEDQzdvmhIelrawWk9VkBxk+Hswiwb\nR9ae7dSpXKp0pRvHdEKpIQyYovlgsmpgoL5xhcKtF6Bn+Eiq9a0HNTKdDdN90OlE\nN+d0tl/eNHgQG5SK7W9ADVtJUUJxym8yEnXugCNNxXpqlEiyuBOeok3fWQSjDxo4\nkg4NaWGjebtUtwKiwt1Fpi1/6kRYN1a706KkpCtmHWtYLroQx0FFI8B3YduIN1kE\nfKNrZjLzYpi5sN/UYop/IYKb1qKW/cCuzQIDAQAB\n-----END RSA PUBLIC KEY-----\n";
+    const RSA_SIG: &str = "uUirVBjVgduAw0+Ly6UT2Qg+IsefB0ue+/iXL4xPJCv3BzZSfiytbEA5JlfKa9p0lInd8oD7XqsyBOZozAfK1lFULO6boc4+BaVqopInwrY23kBCTmqf3LZzEiY2gpUzW7PDmwfBle3dLK7szTTM8Xs+/knzF9ujvrPIc/0XVsmZkm/jwwA1uoRwDUuMpI9HK7avVRQlEQ0JsophuYklwVX0udJNP64pTzfL6QzYHYOHlOnypDLbe6z7K0Diiap/wnlNcNLh+dG+cjiM1ruC66dyW2kfhKLZUe6XkkVRYD/f6sJmS4QU+lj7Qdwi55p16YjJURQChspkfoD8S6cFOw==";
+    const EC256_PUB: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGm2JMOj64hOQU0pJ5qW4T/DZfkcB\n5R6csuDQnrQ7gxnfHwsYC4wM83kXcSpXdVPS04Dbm4qZlYbro/oQOo6iAw==\n-----END PUBLIC KEY-----\n";
+    const EC256_SIG: &str = "MEUCIHi9UYSrHKjowKn2L4CNadEPnHLsWfmu+RUoYm7OpiMUAiEAyaiyDYWcY0NrZRVLdL1QEvCgtTSSb4DateFrKY5VZRY=";
+    const EC384_PUB: &str = "-----BEGIN PUBLIC KEY-----\nMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE2JowWJ44tQa7Gtv0LAUWjc3lAN8VaNw3\nbgbg7BKlyTZi5jC/WuKRrElVZlxNCvqt17kwvsuG/tv055reNEpBq7kDlCt8k2Y/\nIHWPAKBoI1NB0KfrvO4WoORBA1ruT4tG\n-----END PUBLIC KEY-----\n";
+    const EC384_SIG: &str = "MGYCMQCI/UDh/AZnR0eFikSu4UNjSR15GHPRNMPIndUpTN66mJNC6umuoufoX3MHpWBMqFwCMQDIyrLZdsAJW3r4JD01qo7X9iRgBNAF59tHooHWDonwTD842oO2+IYkpFDhVkcxDpc=";
+    const SMALL_RSA_PUB: &str = "-----BEGIN PUBLIC KEY-----\nMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDcUlJ46oVv6olf6ihwjDUlvqhK\nskcFXrFKVRlYo/kjFVw8JBw9r0RN2p/latN+WIJv3XDL2Fda63OXjQ/SGYW2l0r1\nS4Aq0wssKK4tTtr6ewwTG2mYuwuJ60X5xHjmG7mGSYYop36nw6Y9WZ2elKaRS3Hd\n/BMeWSP3v5hXFYSJqQIDAQAB\n-----END PUBLIC KEY-----\n";
+    const SECP256K1_PUB: &str = "-----BEGIN PUBLIC KEY-----\nMFYwEAYHKoZIzj0CAQYFK4EEAAoDQgAEQLe/PeTLdehhlfxOXWgW8pSw1LiWp9CF\nxzhdKZ3hicTTq7ftoJWn23tojYCqeRzyKV1N7ijJKWr21PhiscVUKA==\n-----END PUBLIC KEY-----\n";
+
     #[test]
     fn signature_verification() {
         assert!(parse_pubkey(TEST_PUB).is_ok());
@@ -1277,18 +1357,46 @@ mod tests {
     }
 
     #[test]
+    fn signature_methods_follow_key_type() {
+        for (pem, kind, sig) in [
+            (RSA_PUB, KeyKind::Rsa, RSA_SIG),
+            (RSA1_PUB, KeyKind::Rsa, RSA_SIG),
+            (EC256_PUB, KeyKind::EcP256, EC256_SIG),
+            (EC384_PUB, KeyKind::EcP384, EC384_SIG),
+            (TEST_PUB, KeyKind::Ed25519, TEST_SIG_B64),
+        ] {
+            assert_eq!(parse_pubkey(pem).unwrap().0, kind);
+            assert!(
+                verify_signature(pem, b"hallo\n", sig.as_bytes()).is_ok(),
+                "{kind:?}"
+            );
+            assert!(
+                verify_signature(pem, b"hallo", sig.as_bytes()).is_err(),
+                "{kind:?}"
+            );
+        }
+        // Signatur einer anderen Schlüsselart passt nicht
+        assert!(verify_signature(RSA_PUB, b"hallo\n", EC256_SIG.as_bytes()).is_err());
+        assert!(verify_signature(EC256_PUB, b"hallo\n", EC384_SIG.as_bytes()).is_err());
+        assert!(verify_signature(EC384_PUB, b"hallo\n", EC256_SIG.as_bytes()).is_err());
+    }
+
+    #[test]
     fn pubkey_validation() {
         assert!(parse_pubkey("").is_err());
         assert!(parse_pubkey("kein pem").is_err());
         assert!(
             parse_pubkey("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").is_err()
         );
-        // RSA-/andere Schlüssel (falsche Länge) werden abgelehnt
         assert!(
             parse_pubkey("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n").is_err()
         );
-        let two = format!("{TEST_PUB}{TEST_PUB}");
-        assert!(parse_pubkey(&two).is_err());
+        assert!(parse_pubkey(&format!("{TEST_PUB}{TEST_PUB}")).is_err());
+        assert!(parse_pubkey(SMALL_RSA_PUB).is_err(), "RSA unter 2048 Bit");
+        assert!(
+            parse_pubkey(SECP256K1_PUB).is_err(),
+            "nicht unterstützte Kurve"
+        );
     }
 
     #[test]

@@ -345,13 +345,22 @@ Repository-Variablen wählen: `RUNS_ON_LINUX` und `RUNS_ON_WINDOWS` (JSON, z. B.
 ### Signierte Updates (optional)
 
 Ohne weitere Einrichtung prüft WinCache nur die SHA-256-Prüfsumme. Wer dem Repository bzw. GitHub nicht allein vertrauen will, kann
-Updates zusätzlich signieren lassen (Ed25519, abgetrennte Signatur über `SHA256SUMS`):
+Updates zusätzlich signieren lassen (abgetrennte Signatur über `SHA256SUMS`). Die Schlüsselart ist frei wählbar; WinCache leitet das
+Verfahren aus dem hinterlegten öffentlichen Schlüssel ab:
 
-1. Schlüsselpaar erzeugen: `openssl genpkey -algorithm ed25519 -out update-signing.pem` (privat) und
-   `openssl pkey -in update-signing.pem -pubout` (öffentlich).
+| Schlüssel | Verfahren |
+|---|---|
+| Ed25519 | Ed25519 |
+| RSA (ab 2048 Bit) | RSASSA-PKCS1-v1_5 mit SHA-256 |
+| ECDSA P-256 | ECDSA mit SHA-256 (DER-Signatur) |
+| ECDSA P-384 | ECDSA mit SHA-384 (DER-Signatur) |
+
+1. Schlüsselpaar erzeugen, z. B. `openssl genpkey -algorithm ed25519 -out update-signing.pem` (oder `-algorithm RSA -pkeyopt rsa_keygen_bits:3072`,
+   `-algorithm EC -pkeyopt ec_paramgen_curve:P-256`) und den öffentlichen Teil mit `openssl pkey -in update-signing.pem -pubout` ausgeben.
 2. Den **privaten** Schlüssel als Repository-Secret `UPDATE_SIGNING_KEY` hinterlegen. Der Release-Schritt (`packaging/sign-release.sh`)
-   signiert dann `SHA256SUMS` und veröffentlicht `SHA256SUMS.sig`. Ohne das Secret wird nicht signiert, der Build läuft normal durch.
-3. Den **öffentlichen** Schlüssel (PEM) in WinCache unter *Einstellungen › Update* eintragen. WinCache prüft ihn beim Speichern.
+   erkennt die Schlüsselart, signiert `SHA256SUMS` und veröffentlicht `SHA256SUMS.sig` (Base64). Ohne das Secret wird nicht signiert, der Build läuft normal durch.
+3. Den **öffentlichen** Schlüssel (PEM, `BEGIN PUBLIC KEY`) in WinCache unter *Einstellungen › Update* eintragen. WinCache prüft ihn beim Speichern
+   (unbekannte Art, zu kleiner RSA-Schlüssel oder nicht unterstützte Kurve werden abgelehnt).
 
 Ist ein Schlüssel hinterlegt, installiert WinCache nur noch Releases mit gültiger `SHA256SUMS.sig`; fehlt die Signatur oder passt sie nicht,
 wird das Update abgelehnt (Meldung im Web-Interface). Ist kein Schlüssel hinterlegt, verhält sich der Updater wie bisher. Releases, die vor
