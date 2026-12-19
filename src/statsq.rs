@@ -1,5 +1,5 @@
 //! Abfragen für das Dashboard (PostgreSQL). Alle Auswertungen laufen in der Datenbank; das Web-Interface
-//! bekommt nur fertig aggregierte, seitenweise Ausschnitte (auch bei 3000 Clients bleiben Antworten klein).
+//! bekommt nur fertig aggregierte, seitenweise Ausschnitte (auch bei sehr vielen Clients bleiben Antworten klein).
 
 use crate::util::now_secs_i64;
 use crate::{

@@ -30,7 +30,7 @@ Alle Einstellungen werden ausschließlich im Web-Interface geändert, in Postgre
 |---|---|
 | Cache | Adresse des Cache-Servers (Standard `0.0.0.0:80`), Ordner, maximale Größe (Standard 100 GiB), Slice-Größe (1 MiB), Höchstalter (30 Tage), Aufräum-Intervall |
 | Zugriff | erlaubte Hosts (Allowlist), immer durchgereichte Hosts, Protokoll zum Microsoft-Server |
-| Leistung | gleichzeitige Verbindungen (4000), optional Limit je Client-Adresse (Standard 0 = aus), Zeitlimit beim Senden an Clients (120 s, 0 = aus), gleichzeitige Downloads vom Ursprung (128) |
+| Leistung | gleichzeitige Verbindungen (4000, Empfehlungen je Hardware in [Leistung](leistung.md)), optional Limit je Client-Adresse (Standard 0 = aus), Zeitlimit beim Senden an Clients (120 s, 0 = aus), gleichzeitige Downloads vom Ursprung (128) |
 | Statistik | Umfang des Anfrageprotokolls (aus, nur Fehler, alles außer Treffer, alles) und Aufbewahrung (Anfragen 7, Minutenwerte 30, Details 90, Protokoll 30 Tage) |
 | Update | Repository, Token, Proxy, zusätzliche Zertifizierungsstelle, öffentlicher Schlüssel für die Signaturprüfung (optional), Prüfintervall, Vorabversionen, automatische Installation, „nur benachrichtigen“ |
 | Web-Interface und Anmeldung | Adresse (Standard `0.0.0.0:8080`), HTTPS, Domäne und Domänencontroller, Rollenlisten, Sitzungsdauer, Anmeldung nur über HTTPS |

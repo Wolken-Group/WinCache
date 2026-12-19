@@ -3,7 +3,7 @@
 //! Der heiße Pfad (eine Anfrage) schickt nur ein kleines Ereignis über einen begrenzten Kanal (`try_send`, nie blockierend).
 //! Ein Aggregator fasst die Ereignisse im Speicher zusammen (je Minute, je Client und Stunde, je Host und Stunde, je Objekt
 //! und Tag) und schreibt sie alle paar Sekunden gebündelt in PostgreSQL. Ist die Datenbank kurz nicht erreichbar, bleiben
-//! die Werte im Speicher und werden beim nächsten Versuch nachgetragen. Auch bei 3000 Clients entstehen so nur wenige
+//! die Werte im Speicher und werden beim nächsten Versuch nachgetragen. Auch bei vielen Clients entstehen so nur wenige
 //! hundert Zeilenänderungen pro Schreibvorgang.
 
 use crate::util::now_secs;

@@ -21,7 +21,7 @@ Web-Interface und Update-Funktion über GitHub-Releases, für Linux und Windows.
 - **HTTPS** für Web-Interface und optional den Cache-Port, Zertifikat per Upload, aus PEM-Dateien oder dem Windows-Zertifikatsspeicher, Erneuerung ohne Neustart.
 - **Updates über GitHub-Releases** mit SHA-256-Prüfung und optionaler Signaturprüfung (Ed25519, RSA, ECDSA).
 - **PostgreSQL** für Einstellungen, Statistik und Protokolle; Einstellungen gelten ohne Neustart und werden im Audit-Protokoll festgehalten.
-- **Ausgelegt für rund 3000 Clients**, siehe [Leistung](docs/leistung.md).
+- **Viele Clients gleichzeitig**: einstellbares Verbindungslimit, gemessene Grenzen und Empfehlungen je Hardware-Größe in [Leistung](docs/leistung.md).
 
 ## So funktioniert es
 

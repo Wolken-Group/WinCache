@@ -188,6 +188,28 @@ def run():
         except OSError:
             check("übergroßer Login-Body abgewiesen (Verbindung beendet)", True)
         check("Prozess läuft am Ende", inst.p.poll() is None)
+        inst.stop()
+
+        # Verbindungslimit: darüber hinaus wird abgewiesen, danach ist der Server sofort wieder erreichbar
+        inst = H.Instance(tmp, settings={"request_log": "off", "max_connections": 100})
+        socks = []
+        for _ in range(250):
+            try:
+                socks.append(socket.create_connection(("127.0.0.1", 18080), timeout=3))
+            except OSError:
+                pass
+        time.sleep(1)
+        st, j = inst.get("/overview")
+        lv = j.get("live", {}) if st == 200 else {}
+        check("Verbindungslimit: nicht mehr als 100 (+1 Verwaltung) aktiv", lv.get("active_conns", 999) <= 101, str(lv.get("active_conns")))
+        check("Verbindungslimit: Überzählige werden gezählt und abgewiesen", lv.get("conn_rejected", 0) >= 100, str(lv.get("conn_rejected")))
+        check("Verwaltungsoberfläche bleibt bei voller Auslastung erreichbar", st == 200, str(st))
+        for so in socks:
+            so.close()
+        time.sleep(1)
+        r = raw(f"GET /healthz HTTP/1.1\r\nHost: {GOOD}\r\nConnection: close\r\n\r\n")
+        check("nach dem Schließen wieder erreichbar", status(r) in (200, 404), r[:40])
+        check("Prozess läuft nach Überlast", inst.p.poll() is None)
     finally:
         H.cleanup()
         H.rm(tmp)

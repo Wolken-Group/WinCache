@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lasttest: Durchsatz bei Treffern, kalter Start, viele Verbindungen, Range-Anfragen, Verbindungslimit, Plattenfehler.
+"""Lasttest: Durchsatz bei Treffern, kalter Start, viele Verbindungen, Range-Anfragen, Verbindungslimit, Grenzen (maximale Clients, RAM je Verbindung), Plattenfehler.
 
 Aufruf: python3 -I tests/load.py [Abschnitt ...]   (ohne Angabe: alle)
 Voraussetzungen: PostgreSQL (WINCACHE_TEST_PG), das Programm (WINCACHE_BIN) und das Lastwerkzeug `oha`
@@ -164,10 +164,10 @@ def cold():
 
 def conns():
     tmp = H.tmpdir("wc-load-")
-    inst = new_inst(tmp, max_connections=3000)
+    inst = new_inst(tmp, max_connections=5000)
     try:
         assert fetch(url("small1.bin"))[0] == 200
-        print("-- Viele gleichzeitige Verbindungen (Limit 3000)")
+        print("-- Viele gleichzeitige Verbindungen (Limit 5000)")
         for c in (1000, 2500):
             report(f"Treffer 100 KB, {c} Verbindungen", oha(url("small1.bin"), c, secs="8"))
             print(f"   RSS {rss_mb(inst)} MB, offene Dateien {fds(inst)}, abgewiesen {live(inst).get('conn_rejected')}")
@@ -205,6 +205,49 @@ def conns():
         st = fetch(url("small1.bin"))[0]
         print(f"   nach dem Schließen wieder erreichbar: {st}; Verwaltungsoberfläche: {inst.get('/overview')[0]}")
     finally:
+        inst.stop()
+        H.rm(tmp)
+
+
+def grenzen():
+    """Maximale Zahl gleichzeitiger Clients: untätige Verbindungen stufenweise öffnen, RAM und Dateien je Verbindung messen."""
+    import socket
+    steps = [int(x) for x in os.environ.get("LOAD_STEPS", "1000,5000,10000,20000,40000").split(",")]
+    tmp = H.tmpdir("wc-load-")
+    inst = new_inst(tmp, max_connections=100000)
+    socks = []
+    try:
+        assert fetch(url("small1.bin"))[0] == 200
+        base = rss_mb(inst)
+        print(f"-- Grenzen: Verbindungslimit 100000, Ausgangs-RSS {base} MB, Dateilimit Client {resource.getrlimit(resource.RLIMIT_NOFILE)[0]}")
+        for target in steps:
+            err = None
+            while len(socks) < target:
+                # Quelladresse wechseln, damit die Ports (je Adresse ~28 000) nicht ausgehen
+                src = f"127.0.{2 + len(socks) // 20000}.1"
+                try:
+                    so = socket.socket()
+                    so.bind((src, 0))
+                    so.settimeout(5)
+                    so.connect(("127.0.0.1", PORT))
+                    socks.append(so)
+                except OSError as e:
+                    err = str(e)
+                    so.close()
+                    break
+            time.sleep(1.5)
+            st = fetch(url("small1.bin"))[0]
+            r = rss_mb(inst)
+            n = len(socks)
+            kb = round((r - base) * 1024 / n) if n else 0
+            print(f"   {n:6d} Verbindungen: aktiv {live(inst).get('active_conns')}, RSS {r} MB (~{kb} KB je Verbindung), "
+                  f"offene Dateien {fds(inst)}, neue Anfrage -> {st}" + (f", Abbruch beim Öffnen: {err}" if err else ""))
+            report(f"Grenzen {n}", {"conns": n, "rss_mb": r, "kb_per_conn": kb, "fds": fds(inst), "status": st})
+            if err:
+                break
+    finally:
+        for so in socks:
+            so.close()
         inst.stop()
         H.rm(tmp)
 
@@ -255,7 +298,7 @@ def platte():
         H.rm(tmp)
 
 
-SECTIONS = {"treffer": hits, "range": ranges, "kalt": cold, "verbindungen": conns, "platte": platte}
+SECTIONS = {"treffer": hits, "range": ranges, "kalt": cold, "verbindungen": conns, "grenzen": grenzen, "platte": platte}
 
 if __name__ == "__main__":
     want = sys.argv[1:] or list(SECTIONS)

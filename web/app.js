@@ -1240,7 +1240,7 @@ function sectionAccess(d) {
 
 function sectionPerf(d) {
   return settingsSection('Leistung und Grenzen', 'Für Netze mit vielen Clients', [
-    { key: 'max_connections', label: 'Maximale gleichzeitige Verbindungen', type: 'number', min: 100, max: 100000, help: 'Für 3000 Clients sind 4000 üblich. Weitere Verbindungen werden abgewiesen.' },
+    { key: 'max_connections', label: 'Maximale gleichzeitige Verbindungen', type: 'number', min: 100, max: 100000, help: 'Obergrenze gleichzeitig offener Verbindungen (Clients plus Verwaltung); weitere werden abgewiesen. Empfehlungen je Hardware: Dokumentation „Leistung“.' },
     { key: 'upstream_concurrency', label: 'Gleichzeitige Abrufe aus dem Internet', type: 'number', min: 1, max: 4096, help: 'Begrenzt die Last auf die Internetanbindung, wenn viele Clients dieselbe neue Datei anfordern (sie warten dann gemeinsam auf einen Abruf).' },
     { key: 'sweep_secs', label: 'Bereinigung alle', type: 'number', min: 10, unit: 'Sekunden' },
     { key: 'evict_grace_secs', label: 'Schonfrist vor dem Entfernen', type: 'number', min: 0, unit: 'Sekunden', help: 'Frisch geladene oder gerade benutzte Objekte bleiben mindestens so lange erhalten.' },
@@ -1249,7 +1249,7 @@ function sectionPerf(d) {
 
 function sectionStats(d, body) {
   body.append(settingsSection('Statistik und Aufbewahrung', 'Metriken, Anfrageprotokoll und Programmprotokoll liegen in PostgreSQL', [
-    { key: 'request_log', label: 'Anfrageprotokoll', type: 'select', options: [['off', 'aus'], ['errors', 'nur Fehler'], ['nonhits', 'alles außer Treffer'], ['all', 'alle Anfragen']], help: 'Bei 3000 Clients erzeugt „alle Anfragen“ viele Zeilen. „Alles außer Treffer“ ist meist ausreichend; die Zähler und Diagramme sind immer vollständig.' },
+    { key: 'request_log', label: 'Anfrageprotokoll', type: 'select', options: [['off', 'aus'], ['errors', 'nur Fehler'], ['nonhits', 'alles außer Treffer'], ['all', 'alle Anfragen']], help: 'Bei vielen Clients erzeugt „alle Anfragen“ viele Zeilen. „Alles außer Treffer“ ist meist ausreichend; die Zähler und Diagramme sind immer vollständig.' },
     { key: 'retain_requests_days', label: 'Anfrageprotokoll aufbewahren', type: 'number', min: 1, max: 365, unit: 'Tage' },
     { key: 'retain_minute_days', label: 'Minutenwerte aufbewahren', type: 'number', min: 1, unit: 'Tage' },
     { key: 'retain_detail_days', label: 'Client-/Host-Statistik aufbewahren', type: 'number', min: 1, unit: 'Tage' },

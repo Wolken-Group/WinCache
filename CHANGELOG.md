@@ -8,6 +8,7 @@ Die Versionsnummer setzt sich aus `MAJOR.MINOR` in `Cargo.toml` und der laufende
 ## 2026-12-19
 
 ### Neu
+- **Maximale Anzahl gleichzeitiger Clients** gemessen und dokumentiert, mit Empfehlungen je Hardware-Größe ([Leistung](docs/leistung.md)). Neuer Lasttest-Abschnitt `grenzen` (`tests/load.py`), neuer Test für das Verbindungslimit in `tests/test_robust.py`.
 - Optionale **Signaturprüfung für Updates**: `SHA256SUMS` wird im Release signiert (`SHA256SUMS.sig`), WinCache installiert dann nur noch signierte Releases.
   Die Schlüsselart ist frei wählbar (Ed25519, RSA ab 2048 Bit, ECDSA P-256/P-384).
 - Einstellung **Limit je Client-Adresse** und **Zeitlimit beim Senden** an Clients.
