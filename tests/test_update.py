@@ -4,7 +4,7 @@
 Aufruf: python3 -I tests/test_update.py   (Programm: WINCACHE_BIN, Datenbank: WINCACHE_TEST_PG)
 Alle Einstellungen laufen über die Web-API (Einrichtungsmodus, localhost); nur die Test-Umgebung nutzt Umgebungsvariablen.
 """
-import hashlib, json, pathlib, subprocess, sys, time
+import base64, hashlib, json, urllib.parse, pathlib, subprocess, sys, time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import harness as H
@@ -110,6 +110,67 @@ def run(tmp):
     s, j = app.post("/update/install")
     check("ohne SHA256SUMS wird nicht installiert", s == 400 and "SHA256SUMS" in j.get("error", ""), str(j))
     gh_set(nosums=False)
+
+    # --- Signaturprüfung (optional) --------------------------------------------------------
+    def put(**kw):
+        return app.post("/settings", {"settings": kw})
+    sd = tmp / "sig"
+    sd.mkdir(exist_ok=True)
+    def ossl_sig(*a, **kw):
+        return subprocess.run(["openssl", *a], check=True, capture_output=True, cwd=sd, **kw)
+    ossl_sig("genpkey", "-algorithm", "ed25519", "-out", "k1.pem")
+    ossl_sig("pkey", "-in", "k1.pem", "-pubout", "-out", "p1.pem")
+    ossl_sig("genpkey", "-algorithm", "ed25519", "-out", "k2.pem")
+    ossl_sig("pkey", "-in", "k2.pem", "-pubout", "-out", "p2.pem")
+    pub1 = (sd / "p1.pem").read_text()
+    pub2 = (sd / "p2.pem").read_text()
+    def sign_with(key):
+        (sd / "sums").write_bytes(H.request(9100, "GET", "/download/SHA256SUMS")[2])
+        ossl_sig("pkeyutl", "-sign", "-inkey", key, "-rawin", "-in", "sums", "-out", "sig")
+        return base64.b64encode((sd / "sig").read_bytes()).decode()
+    def set_sig(v):
+        H.request(9100, "GET", "/__set?sig=" + urllib.parse.quote(v, safe=""))
+    s, j = put(update_pubkey_pem="kein schlüssel")
+    check("ungültiger Signaturschlüssel wird abgelehnt", s == 400 and "Signaturschlüssel" in str(j), str(j)[:200])
+    ossl_sig("genpkey", "-algorithm", "ed25519", "-out", "k3.pem")
+    ossl_sig("req", "-x509", "-key", "k3.pem", "-out", "c3.pem", "-subj", "/CN=x", "-days", "2")
+    s, j = put(update_pubkey_pem=(sd / "c3.pem").read_text())
+    check("Zertifikat statt Schlüssel wird abgelehnt", s == 400, str(j)[:200])
+    ossl_sig("genpkey", "-algorithm", "RSA", "-out", "rsa.pem")
+    ossl_sig("pkey", "-in", "rsa.pem", "-pubout", "-out", "rsap.pem")
+    s, j = put(update_pubkey_pem=(sd / "rsap.pem").read_text())
+    check("RSA-Schlüssel wird abgelehnt (nur Ed25519)", s == 400 and "Ed25519" in str(j), str(j)[:200])
+    s, j = put(update_pubkey_pem=pub1)
+    check("öffentlicher Ed25519-Schlüssel wird gespeichert", s == 200 and app.get("/update")[1]["signature_required"] is True, str(j)[:200])
+    recheck(app)
+    check("Release ohne Signatur: Prüfung meldet weiter das Update", app.get("/update")[1]["update_available"] is True)
+    s, j = app.post("/update/install")
+    check("ohne Signatur wird nicht installiert", s == 400 and "Signatur" in j.get("error", ""), str(j))
+    check("ohne Signatur bleibt nichts liegen", not (upd / "pending.deb").exists() and not list(upd.glob("*.part")))
+    set_sig(sign_with("k2.pem"))
+    s, j = app.post("/update/install")
+    check("Signatur eines fremden Schlüssels wird abgelehnt", s == 400 and "Signatur" in j.get("error", ""), str(j))
+    set_sig("kein base64!")
+    s, j = app.post("/update/install")
+    check("unlesbare Signatur wird abgelehnt", s == 400 and "Signatur" in j.get("error", ""), str(j))
+    good = sign_with("k1.pem")
+    set_sig(good[:-6] + ("AAAAAA" if not good.endswith("AAAAAA") else "BBBBBB"))
+    s, j = app.post("/update/install")
+    check("verfälschte Signatur wird abgelehnt", s == 400 and "Signatur" in j.get("error", ""), str(j))
+    check("nach Ablehnung liegt kein Paket bereit", not (upd / "pending.deb").exists())
+    s, j = put(update_pubkey_pem=pub2)
+    set_sig(good)
+    s, j = app.post("/update/install")
+    check("gültige Signatur, aber anderer hinterlegter Schlüssel: abgelehnt", s == 400 and "Signatur" in j.get("error", ""), str(j))
+    s, j = put(update_pubkey_pem=pub1)
+    s, j = app.post("/update/install")
+    check("gültige Signatur: Installation wird übergeben", s == 200 and j.get("ok") is True, str(j))
+    check("mit gültiger Signatur liegt das Paket bereit", (upd / "pending.deb").is_file())
+    (upd / "pending.deb").unlink()
+    (upd / "last.json").unlink(missing_ok=True)
+    s, j = put(update_pubkey_pem="")
+    check("Schlüssel lässt sich wieder entfernen", s == 200 and app.get("/update")[1]["signature_required"] is False, str(j)[:200])
+    set_sig("")
 
     # --- Erfolgreiche Übergabe -------------------------------------------------------------
     gh_set(redirect=False)

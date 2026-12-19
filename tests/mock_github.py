@@ -4,7 +4,7 @@ import hashlib, http.server, json, socketserver, sys, urllib.parse
 
 TOKEN = "tok123"
 state = {"version": "0.2.0", "pre_version": "0.3.0-dev", "corrupt": False, "nosums": False,
-         "foreign": False, "redirect": False, "log": []}
+         "foreign": False, "redirect": False, "sig": "", "log": []}
 
 
 def genuine(name):
@@ -23,6 +23,8 @@ def asset_names(ver):
     names = [f"wincache_{d}_amd64.deb", f"wincache_{d}_arm64.deb", f"WinCache-Setup-{ver}.exe"]
     if not state["nosums"]:
         names.append("SHA256SUMS")
+        if state["sig"]:
+            names.append("SHA256SUMS.sig")
     return names
 
 
@@ -35,6 +37,8 @@ def sums_text(ver):
 
 
 def body_of(name):
+    if name == "SHA256SUMS.sig":
+        return state["sig"].encode()
     return sums_text(name_ver[name]) if name == "SHA256SUMS" else served(name)
 
 
@@ -45,7 +49,7 @@ def release(base, ver, prerelease):
     assets = []
     for n in asset_names(ver):
         name_ver[n] = ver
-        data = sums_text(ver) if n == "SHA256SUMS" else served(n)
+        data = sums_text(ver) if n == "SHA256SUMS" else state["sig"].encode() if n == "SHA256SUMS.sig" else served(n)
         host = "http://localhost:9100" if state["foreign"] else base
         assets.append({"name": n, "size": len(data), "url": f"{host}/repos/ORG/releases/assets/{n}",
                        "browser_download_url": f"{base}/download/{n}"})

@@ -50,6 +50,10 @@ pub struct Settings {
     pub upstream_scheme: String,
     pub upstream_concurrency: u32,
     pub max_connections: u32,
+    /// Höchstzahl gleichzeitiger Verbindungen je Client-Adresse am Cache-Port (0 = unbegrenzt)
+    pub max_connections_per_ip: u32,
+    /// Läuft das Senden an einen Client so lange ohne Fortschritt, wird die Verbindung beendet (0 = aus)
+    pub client_write_timeout_secs: u64,
     pub sweep_secs: u64,
     pub evict_grace_secs: u64,
     // --- Statistik und Protokolle -------------------------------------------------
@@ -66,6 +70,8 @@ pub struct Settings {
     pub update_notify_only: bool,
     /// Zusätzliche vertrauenswürdige Zertifizierungsstellen (PEM) für die Update-Abfrage
     pub update_ca_pem: String,
+    /// Öffentlicher Ed25519-Schlüssel (PEM) zur Signaturprüfung von Updates; leer = keine Prüfung
+    pub update_pubkey_pem: String,
     // --- Web-Interface ------------------------------------------------------------
     pub admin_listen: String,
     pub admin_https: bool,
@@ -105,6 +111,8 @@ impl Default for Settings {
             upstream_scheme: "http".into(),
             upstream_concurrency: 128,
             max_connections: 4000,
+            max_connections_per_ip: 0,
+            client_write_timeout_secs: 120,
             sweep_secs: 600,
             evict_grace_secs: 120,
             request_log: "nonhits".into(),
@@ -118,6 +126,7 @@ impl Default for Settings {
             update_check_hours: 6,
             update_notify_only: false,
             update_ca_pem: String::new(),
+            update_pubkey_pem: String::new(),
             admin_listen: "0.0.0.0:8080".into(),
             admin_https: false,
             tls_source: "dashboard".into(),
@@ -272,6 +281,18 @@ impl Settings {
             "Gleichzeitige Upstream-Anfragen",
         )?;
         range(self.max_connections, 100, 100_000, "Maximale Verbindungen")?;
+        range(
+            self.max_connections_per_ip,
+            0,
+            100_000,
+            "Verbindungen je Client-Adresse",
+        )?;
+        range(
+            self.client_write_timeout_secs,
+            0,
+            3600,
+            "Zeitlimit beim Senden an Clients (Sekunden)",
+        )?;
         range(self.sweep_secs, 10, 86_400, "Aufräum-Intervall (Sekunden)")?;
         range(
             self.evict_grace_secs,
@@ -320,6 +341,15 @@ impl Settings {
             if count_pem_certs(&self.update_ca_pem)? == 0 {
                 bail!("Zusätzliche Zertifizierungsstellen: kein Zertifikat gefunden");
             }
+        }
+        self.update_pubkey_pem = self.update_pubkey_pem.trim().to_string();
+        if !self.update_pubkey_pem.is_empty() {
+            if self.update_pubkey_pem.len() > 4096 {
+                bail!("Signaturschlüssel: höchstens 4 KiB");
+            }
+            crate::update::parse_pubkey(&self.update_pubkey_pem)
+                .map_err(|e| anyhow!("Signaturschlüssel: {e}"))?;
+            self.update_pubkey_pem.push('\n');
         }
         // HTTPS-Zertifikat
         self.tls_source = self.tls_source.trim().to_ascii_lowercase();
@@ -777,6 +807,7 @@ mod tests {
         bad(&|s| s.admin_listen = s.cache_listen.clone());
         bad(&|s| s.login_connection = "klartext".into());
         bad(&|s| s.update_ca_pem = "kein pem".into());
+        bad(&|s| s.update_pubkey_pem = "kein pem".into());
     }
 
     #[test]

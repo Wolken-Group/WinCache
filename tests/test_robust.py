@@ -118,6 +118,53 @@ def run():
         check("danach Cache normal", r[0] == 200)
         check("Prozess läuft weiter", inst.p.poll() is None)
 
+        # Zeitlimit beim Senden: ein Client, der nichts liest, wird getrennt
+        inst.set(client_write_timeout_secs=2)
+        H.request(18080, "GET", f"/f/rng.bin?cacheHostOrigin={GOOD}")
+        sl = socket.socket()
+        sl.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        sl.connect(("127.0.0.1", 18080))
+        sl.sendall(f"GET /f/rng.bin?cacheHostOrigin={GOOD} HTTP/1.1\r\nHost: {GOOD}\r\n\r\n".encode())
+        time.sleep(6)
+        sl.settimeout(3)
+        got = 0
+        try:
+            while True:
+                c = sl.recv(1 << 20)
+                if not c:
+                    break
+                got += len(c)
+        except (socket.timeout, ConnectionError):
+            pass
+        sl.close()
+        check("Client ohne Lesefortschritt wird nach dem Zeitlimit getrennt (nicht die ganze Datei gesendet)", got < 10_000_000, str(got))
+        r = H.request(18080, "GET", f"/f/rng.bin?cacheHostOrigin={GOOD}")
+        check("danach Cache normal (Zeitlimit)", r[0] == 200 and len(r[2]) == 10_000_123, str(r[0]))
+        inst.set(client_write_timeout_secs=120)
+
+        # Limit je Client-Adresse
+        inst.set(max_connections_per_ip=3)
+        held = [socket.create_connection(("127.0.0.1", 18080), timeout=3) for _ in range(3)]
+        time.sleep(0.3)
+        extra = socket.create_connection(("127.0.0.1", 18080), timeout=3)
+        extra.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        try:
+            data = extra.recv(100)
+        except ConnectionError:
+            data = b""
+        extra.close()
+        check("vierte Verbindung derselben Adresse wird abgewiesen", data == b"", str(data[:30]))
+        held[0].close()
+        time.sleep(0.5)
+        r = H.request(18080, "GET", "/healthz")
+        check("nach dem Schließen wieder möglich", r[0] == 200, str(r[0]))
+        for h in held[1:]:
+            h.close()
+        inst.set(max_connections_per_ip=0)
+        check("Limit 0 = unbegrenzt", all(H.request(18080, "GET", "/healthz")[0] == 200 for _ in range(5)))
+        s, j = inst.post("/settings", {"settings": {"max_connections_per_ip": -1}})
+        check("ungültiger Wert wird abgelehnt", s == 400, str(j)[:100])
+
         # Web-Interface: Schreibzugriffe nur mit Sonderheader, fremder Ursprung wird abgewiesen
         for hdrs, name in (({}, "ohne Header"), ({"X-WinCache": "1", "Origin": "https://evil.example"}, "fremder Origin"),
                            ({"X-WinCache": "1", "Sec-Fetch-Site": "cross-site"}, "cross-site")):

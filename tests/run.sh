@@ -18,3 +18,4 @@ python3 -I tests/test_update.py
 python3 -I tests/test_supervise.py
 python3 -I tests/test_disk.py
 python3 -I tests/test_robust.py
+bash tests/test_sign_script.sh

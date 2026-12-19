@@ -1223,6 +1223,8 @@ function sectionCache(d) {
     { key: 'cache_tls_listen', label: 'Adresse (HTTPS), optional', placeholder: 'leer = aus, z. B. 0.0.0.0:443', help: 'Zusätzlicher verschlüsselter Port. Benötigt ein Zertifikat (Bereich „HTTPS“).' },
     { key: 'cache_dir', label: 'Cache-Verzeichnis', placeholder: 'leer = im Datenverzeichnis', help: 'Eine Änderung gilt erst nach einem Neustart; vorhandene Dateien werden nicht verschoben.' },
     { key: 'max_size_mb', label: 'Maximale Größe', type: 'number', min: 100, unit: 'MiB', help: 'Ist der Cache voll, werden die am längsten ungenutzten Objekte entfernt.' },
+    { key: 'max_connections_per_ip', label: 'Verbindungen je Client-Adresse', type: 'number', min: 0, max: 100000, help: '0 = unbegrenzt. Begrenzt, wie viele Verbindungen eine einzelne Adresse am Cache-Port gleichzeitig offen halten darf. Hinter NAT teilen sich viele Clients eine Adresse – dann großzügig wählen (z. B. 200).' },
+    { key: 'client_write_timeout_secs', label: 'Zeitlimit beim Senden an Clients', type: 'number', min: 0, max: 3600, unit: 'Sekunden', help: 'Nimmt ein Client so lange keine Daten an (sehr langsame oder hängende Verbindung), wird die Verbindung getrennt. 0 = aus.' },
     { key: 'slice_kb', label: 'Abschnittsgröße (Slice)', type: 'number', min: 64, max: 16384, unit: 'KiB', help: 'Delivery Optimization fordert 1 MiB große Teile an; die Voreinstellung 1024 passt dazu. Gilt für neue Objekte.' },
     { key: 'max_age_days', label: 'Maximales Alter', type: 'number', min: 1, unit: 'Tage', help: 'Objekte, die so lange nicht abgerufen wurden, werden entfernt.' },
     { key: 'upstream_scheme', label: 'Verbindung zum Microsoft-Server', type: 'select', options: [['http', 'HTTP (üblich)'], ['https', 'HTTPS']], help: 'Die Inhalte sind durch Microsoft signiert; HTTP ist üblich. HTTPS nur, wenn die Firewall HTTP verbietet.' },
@@ -1306,6 +1308,7 @@ function sectionUpdate(d, body) {
     { key: 'update_token', label: 'GitHub-Zugriffstoken (optional)', type: 'secret', set: !!d.secrets.update_token_set, secretKey: true, help: d.secrets.update_token_set ? 'Ein Token ist gespeichert. Zum Ersetzen neuen Wert eingeben; zum Entfernen „-“ eingeben.' : 'Nur nötig für private Repositories oder höhere Abfragegrenzen. Es genügt Lesezugriff auf „Contents“.' },
     { key: 'update_proxy', label: 'Proxy für Update-Abfragen (optional)', value: d.secrets.update_proxy || '', placeholder: 'http://proxy.firma.example:3128', help: 'Passwörter in der Adresse werden gespeichert, aber nicht wieder angezeigt.' },
     { key: 'update_ca_pem', label: 'Zusätzliche Zertifizierungsstelle (PEM)', type: 'pem', wide: true, help: `Nur nötig, wenn die Verbindung zu GitHub durch einen Proxy mit eigenem Zertifikat läuft. Zurzeit ${fmtInt(u.ca_count || 0)} Zertifikat(e) hinterlegt.` },
+    { key: 'update_pubkey_pem', label: 'Öffentlicher Schlüssel für die Signaturprüfung (PEM, optional)', type: 'pem', wide: true, placeholder: '-----BEGIN PUBLIC KEY-----', help: u.signature_required ? 'Signaturprüfung ist AKTIV: Updates ohne gültige Signatur (SHA256SUMS.sig, Ed25519) werden abgelehnt. Zum Abschalten das Feld leeren.' : 'Leer = keine Signaturprüfung (es gilt nur die Prüfsumme). Ed25519-Schlüssel, erzeugt z. B. mit „openssl genpkey -algorithm ed25519“; hier der öffentliche Teil („openssl pkey -pubout“).' },
   ], d));
 }
 

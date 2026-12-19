@@ -39,7 +39,7 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: v
         shell: bash
         run: |
@@ -74,11 +74,11 @@ jobs:
     env:
       WINCACHE_VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Format prüfen
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -96,7 +96,7 @@ jobs:
           echo "WINCACHE_TEST_PG=postgresql://wctest:wctest@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
       - name: Integrationstests (Cache, Anmeldung, HTTPS und Update gegen Mock-Server und PostgreSQL)
         run: bash tests/run.sh
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-deb
       - name: .deb bauen
@@ -107,7 +107,7 @@ jobs:
           ls -l target/debian
           dpkg-deb -I target/debian/*.deb
           dpkg-deb -c target/debian/*.deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: deb
           path: target/debian/wincache_*.deb
@@ -120,9 +120,9 @@ jobs:
     env:
       WINCACHE_VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Unit-Tests
         run: cargo test --locked
       - name: Clippy (Windows-Code)
@@ -222,7 +222,7 @@ jobs:
             packaging\windows\wincache.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC fehlgeschlagen ($LASTEXITCODE)" }
           Get-ChildItem dist | Format-Table Name, Length
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: installer
           path: dist/WinCache-Setup-*.exe
@@ -236,7 +236,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.RUNS_ON_LINUX || '["ubuntu-22.04"]') }}
     continue-on-error: true
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: deb
           path: pkg
@@ -292,7 +292,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.RUNS_ON_WINDOWS || '["windows-latest"]') }}
     continue-on-error: true
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: installer
           path: pkg
@@ -436,7 +436,10 @@ jobs:
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
       KEEP_PRERELEASES: ${{ vars.KEEP_PRERELEASES || '10' }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: packaging
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -445,6 +448,11 @@ jobs:
         run: |
           sha256sum wincache_*.deb WinCache-Setup-*.exe > SHA256SUMS
           cat SHA256SUMS
+      - name: Prüfsummen signieren (optional)
+        # Ohne Secret UPDATE_SIGNING_KEY (Ed25519, privater Schlüssel als PEM) wird nicht signiert; der Build bricht dann nicht ab.
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: bash packaging/sign-release.sh dist
       - name: Release erstellen
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

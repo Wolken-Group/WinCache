@@ -28,6 +28,149 @@ const BACKLOG: i32 = 4096;
 const ADMIN_MAX_CONNS: usize = 256;
 const RETRY_SECS: u64 = 15;
 
+/// Gleichzeitige Verbindungen je Client-Adresse (nur Cache-Ports).
+static PER_IP: Mutex<Option<HashMap<std::net::IpAddr, u32>>> = Mutex::new(None);
+
+struct IpGuard(std::net::IpAddr);
+
+impl IpGuard {
+    /// `None`, wenn die Adresse bereits `limit` Verbindungen offen hält.
+    fn acquire(ip: std::net::IpAddr, limit: u32) -> Option<Self> {
+        let mut g = PER_IP.lock().unwrap();
+        let n = g.get_or_insert_with(HashMap::new).entry(ip).or_insert(0);
+        if limit > 0 && *n >= limit {
+            return None;
+        }
+        *n += 1;
+        Some(Self(ip))
+    }
+}
+
+impl Drop for IpGuard {
+    fn drop(&mut self) {
+        if let Some(m) = PER_IP.lock().unwrap().as_mut() {
+            if let Some(n) = m.get_mut(&self.0) {
+                *n -= 1;
+                if *n == 0 {
+                    m.remove(&self.0);
+                }
+            }
+        }
+    }
+}
+
+/// Kapselt eine Verbindung: Kommt beim Schreiben so lange kein Byte durch, endet sie mit `TimedOut`
+/// (schützt vor hängenden oder extrem langsamen Clients, die Speicher und Verbindungen belegen).
+struct WriteTimeout<T> {
+    inner: T,
+    limit: Duration,
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<T> WriteTimeout<T> {
+    fn new(inner: T, secs: u64) -> Self {
+        Self {
+            inner,
+            limit: Duration::from_secs(secs),
+            sleep: None,
+        }
+    }
+
+    fn pending(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        use std::future::Future;
+        if self.limit.is_zero() {
+            return std::task::Poll::Pending;
+        }
+        let limit = self.limit;
+        let sleep = self
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        match sleep.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Client nimmt keine Daten an (Zeitlimit beim Senden)",
+            ))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteTimeout<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteTimeout<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        use std::task::Poll;
+        match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(r) => {
+                self.sleep = None;
+                Poll::Ready(r)
+            }
+            Poll::Pending => match self.pending(cx) {
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                _ => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        use std::task::Poll;
+        match std::pin::Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(r) => {
+                self.sleep = None;
+                Poll::Ready(r)
+            }
+            Poll::Pending => match self.pending(cx) {
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                _ => Poll::Pending,
+            },
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        use std::task::Poll;
+        match std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(r) => {
+                self.sleep = None;
+                Poll::Ready(r)
+            }
+            Poll::Pending => match self.pending(cx) {
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                _ => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Cache,
@@ -274,10 +417,24 @@ async fn accept_loop(app: Arc<App>, listener: TcpListener, mode: Mode, cancel: C
             drop(stream);
             continue;
         };
+        let ip_guard = if matches!(mode, Mode::Admin { .. }) {
+            None
+        } else {
+            let limit = app.hub.get().s.max_connections_per_ip;
+            match IpGuard::acquire(peer.ip(), limit) {
+                Some(g) => Some(g),
+                None => {
+                    app.metrics.conn_rejected.fetch_add(1, Relaxed);
+                    drop(stream);
+                    continue;
+                }
+            }
+        };
         tune(&stream);
         let app = app.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip = ip_guard;
             let metrics = app.metrics.clone();
             let _g = ConnGuard::new(&metrics.active_conns);
             if let Err(e) = connection(app, stream, peer, mode).await {
@@ -316,15 +473,21 @@ async fn connection(
 ) -> anyhow::Result<()> {
     match mode {
         Mode::Cache => {
+            let secs = app.hub.get().s.client_write_timeout_secs;
             let svc = service_fn(move |req| crate::proxy::handle(app.clone(), peer, req));
-            http().serve_connection(TokioIo::new(stream), svc).await?;
+            http()
+                .serve_connection(TokioIo::new(WriteTimeout::new(stream, secs)), svc)
+                .await?;
         }
         Mode::CacheTls => {
             let acceptor = app.tls.acceptor();
             let tls =
                 tokio::time::timeout(Duration::from_secs(15), acceptor.accept(stream)).await??;
+            let secs = app.hub.get().s.client_write_timeout_secs;
             let svc = service_fn(move |req| crate::proxy::handle(app.clone(), peer, req));
-            http().serve_connection(TokioIo::new(tls), svc).await?;
+            http()
+                .serve_connection(TokioIo::new(WriteTimeout::new(tls, secs)), svc)
+                .await?;
         }
         Mode::Admin { https } => {
             if !https {

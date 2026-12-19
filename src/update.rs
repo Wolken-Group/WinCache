@@ -2,6 +2,8 @@
 //!
 //! Ablauf: neuestes Release abfragen → passendes Paket wählen (.deb bzw. Windows-Installer) →
 //! SHA-256 gegen die veröffentlichte `SHA256SUMS` prüfen → Paket übergeben.
+//! Ist im Web-Interface ein öffentlicher Ed25519-Schlüssel hinterlegt, muss zusätzlich die abgetrennte
+//! Signatur `SHA256SUMS.sig` über die `SHA256SUMS` stimmen; sonst wird das Update abgelehnt.
 //! Linux: Datei `<data-dir>/updates/pending.deb`, ein root-Dienst (systemd path unit) installiert sie.
 //! Windows: die vom Installer angelegte Aufgabe "WinCacheUpdate" (SYSTEM, nur auf Anforderung) startet den Inno-Setup-Installer;
 //! der Dienst selbst läuft ohne erhöhte Rechte und darf nur diese Aufgabe starten.
@@ -216,6 +218,8 @@ pub struct Settings {
     pub proxy: String,
     /// Zusätzliche Zertifizierungsstellen (PEM), denen für Update-Abfragen vertraut wird
     pub ca_pem: String,
+    /// Öffentlicher Ed25519-Schlüssel (PEM) zur Signaturprüfung; leer = keine Prüfung
+    pub pubkey_pem: String,
     pub notify_only: bool,
     pub check_hours: u64,
 }
@@ -229,10 +233,68 @@ impl Settings {
             auto: sn.s.update_auto,
             proxy: sn.update_proxy.clone(),
             ca_pem: sn.s.update_ca_pem.clone(),
+            pubkey_pem: sn.s.update_pubkey_pem.clone(),
             notify_only: sn.s.update_notify_only,
             check_hours: sn.s.update_check_hours,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Signaturprüfung (Ed25519)
+// ---------------------------------------------------------------------------
+
+/// Name der abgetrennten Signatur im Release (Signatur über die Datei `SHA256SUMS`).
+pub const SIG_ASSET: &str = "SHA256SUMS.sig";
+
+/// DER-Präfix einer SubjectPublicKeyInfo für Ed25519 (danach folgen die 32 Schlüsselbytes).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// Liest einen öffentlichen Ed25519-Schlüssel (`-----BEGIN PUBLIC KEY-----`) und gibt die 32 Schlüsselbytes zurück.
+pub fn parse_pubkey(pem: &str) -> Result<[u8; 32]> {
+    let mut it = x509_parser::pem::Pem::iter_from_buffer(pem.as_bytes());
+    let p = it
+        .next()
+        .ok_or_else(|| anyhow!("Kein PEM-Block gefunden"))?
+        .map_err(|e| anyhow!("PEM nicht lesbar: {e}"))?;
+    if it.next().is_some() {
+        bail!("Es darf nur ein öffentlicher Schlüssel hinterlegt werden");
+    }
+    if p.label != "PUBLIC KEY" {
+        bail!(
+            "Erwartet wird ein öffentlicher Schlüssel (BEGIN PUBLIC KEY), gefunden: {}",
+            p.label
+        );
+    }
+    let der = &p.contents;
+    if der.len() != 44 || der[..12] != ED25519_SPKI_PREFIX {
+        bail!("Kein Ed25519-Schlüssel (erzeugen z. B. mit: openssl genpkey -algorithm ed25519)");
+    }
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&der[12..]);
+    Ok(k)
+}
+
+/// Prüft die Signatur (64 Rohbytes oder deren Base64-Text) über `data`.
+pub fn verify_signature(pubkey_pem: &str, data: &[u8], sig: &[u8]) -> Result<()> {
+    use base64::Engine;
+    let key = parse_pubkey(pubkey_pem)?;
+    let raw: Vec<u8> = if sig.len() == 64 {
+        sig.to_vec()
+    } else {
+        let text: String = String::from_utf8_lossy(sig)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(text.as_bytes())
+            .map_err(|_| anyhow!("Signaturdatei nicht lesbar"))?
+    };
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(data, &raw)
+        .map_err(|_| anyhow!("Signatur ungültig"))
 }
 
 /// Akzeptiert `Owner/Name` sowie `https://github.com/Owner/Name(.git)`.
@@ -398,6 +460,7 @@ pub struct Latest {
     pub asset: Option<String>,
     pub asset_size: Option<u64>,
     pub has_checksums: bool,
+    pub has_signature: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -429,6 +492,7 @@ struct Found {
     latest: Latest,
     asset: Option<GhAsset>,
     sums: Option<GhAsset>,
+    sig: Option<GhAsset>,
 }
 
 pub struct Updater {
@@ -662,6 +726,7 @@ impl Updater {
         let target = current_target();
         let asset = target.and_then(|t| pick_asset(&best.assets, t)).cloned();
         let sums = best.assets.iter().find(|a| a.name == "SHA256SUMS").cloned();
+        let sig = best.assets.iter().find(|a| a.name == SIG_ASSET).cloned();
         let mut notes = best.body.clone().unwrap_or_default();
         if notes.chars().count() > 4000 {
             notes = notes.chars().take(4000).collect::<String>() + " …";
@@ -677,11 +742,13 @@ impl Updater {
             asset: asset.as_ref().map(|a| a.name.clone()),
             asset_size: asset.as_ref().map(|a| a.size),
             has_checksums: sums.is_some(),
+            has_signature: sig.is_some(),
         };
         Ok(Found {
             latest,
             asset,
             sums,
+            sig,
         })
     }
 
@@ -727,19 +794,24 @@ impl Updater {
 
     // ----- Download und Installation --------------------------------------------
 
-    async fn fetch_text(&self, s: &Settings, a: &GhAsset, max: usize) -> Result<String> {
+    async fn fetch_small(
+        &self,
+        s: &Settings,
+        a: &GhAsset,
+        max: usize,
+        what: (&'static str, &'static str),
+    ) -> Result<Vec<u8>> {
         let resp = self
             .send(
                 self.asset_request(s, a)?.timeout(Duration::from_secs(60)),
                 s,
-                "Prüfsummen konnten nicht geladen werden",
+                what.0,
             )
             .await?;
         if !resp.status().is_success() {
-            return Err(http_error(resp.status(), "Prüfsummen-Download"));
+            return Err(http_error(resp.status(), what.1));
         }
-        let b = read_limited(resp, max).await?;
-        Ok(String::from_utf8_lossy(&b).into_owned())
+        read_limited(resp, max).await
     }
 
     /// Mit Token über die API-URL (funktioniert auch bei privaten Repositories),
@@ -833,7 +905,34 @@ impl Updater {
         let sums = found.sums.ok_or_else(|| {
             anyhow!("Das Release enthält keine SHA256SUMS – Installation aus Sicherheitsgründen abgelehnt")
         })?;
-        let sums_text = self.fetch_text(&s, &sums, MAX_SUMS_BYTES).await?;
+        let sums_bytes = self
+            .fetch_small(
+                &s,
+                &sums,
+                MAX_SUMS_BYTES,
+                (
+                    "Prüfsummen konnten nicht geladen werden",
+                    "Prüfsummen-Download",
+                ),
+            )
+            .await?;
+        if !s.pubkey_pem.trim().is_empty() {
+            let sig = found.sig.ok_or_else(|| {
+                anyhow!("Das Release enthält keine Signatur ({SIG_ASSET}) – Installation abgelehnt, da ein Signaturschlüssel hinterlegt ist")
+            })?;
+            let sig_bytes = self
+                .fetch_small(
+                    &s,
+                    &sig,
+                    4096,
+                    ("Signatur konnte nicht geladen werden", "Signatur-Download"),
+                )
+                .await?;
+            verify_signature(&s.pubkey_pem, &sums_bytes, &sig_bytes).map_err(|e| {
+                anyhow!("{e} – Installation abgelehnt (Signatur passt nicht zum hinterlegten Schlüssel)")
+            })?;
+        }
+        let sums_text = String::from_utf8_lossy(&sums_bytes).into_owned();
         let expected = parse_sums(&sums_text, &asset.name)
             .ok_or_else(|| anyhow!("Für {} steht keine Prüfsumme in SHA256SUMS", asset.name))?;
 
@@ -1010,6 +1109,7 @@ impl Updater {
             "api": self.api,
             "notify_only": s.notify_only,
             "check_hours": s.check_hours,
+            "signature_required": !s.pubkey_pem.trim().is_empty(),
             "ca_count": crate::settings::count_pem_certs(&s.ca_pem).unwrap_or(0),
             "can_install": !s.notify_only && self.can_apply(),
             "package": match current_target() {
@@ -1154,6 +1254,43 @@ mod tests {
         );
     }
 
+    const TEST_PUB: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAuzHIv6X9ASTnTe1ybyVQZNB56O2SZU/1AIkwXSfeQwc=\n-----END PUBLIC KEY-----\n";
+    const TEST_SIG_B64: &str =
+        "hmd+j3t2yc7AVH0XzPS/ziMKJ68a/TUxz78sO5N+Gse/Wi8sZ1NVloXkfHrwmeQf8VNUgZewh+LGa3xth8VECQ==";
+
+    #[test]
+    fn signature_verification() {
+        assert!(parse_pubkey(TEST_PUB).is_ok());
+        assert!(verify_signature(TEST_PUB, b"hallo\n", TEST_SIG_B64.as_bytes()).is_ok());
+        let with_nl = format!("{TEST_SIG_B64}\n");
+        assert!(verify_signature(TEST_PUB, b"hallo\n", with_nl.as_bytes()).is_ok());
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(TEST_SIG_B64)
+            .unwrap();
+        assert!(verify_signature(TEST_PUB, b"hallo\n", &raw).is_ok());
+        assert!(verify_signature(TEST_PUB, b"hallo", TEST_SIG_B64.as_bytes()).is_err());
+        assert!(verify_signature(TEST_PUB, b"hallo\n", b"").is_err());
+        let mut bad = raw.clone();
+        bad[0] ^= 1;
+        assert!(verify_signature(TEST_PUB, b"hallo\n", &bad).is_err());
+    }
+
+    #[test]
+    fn pubkey_validation() {
+        assert!(parse_pubkey("").is_err());
+        assert!(parse_pubkey("kein pem").is_err());
+        assert!(
+            parse_pubkey("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").is_err()
+        );
+        // RSA-/andere Schlüssel (falsche Länge) werden abgelehnt
+        assert!(
+            parse_pubkey("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n").is_err()
+        );
+        let two = format!("{TEST_PUB}{TEST_PUB}");
+        assert!(parse_pubkey(&two).is_err());
+    }
+
     #[test]
     fn token_only_goes_to_api_origin() {
         assert!(same_origin(
@@ -1182,6 +1319,7 @@ mod tests {
             auto: false,
             proxy: String::new(),
             ca_pem: String::new(),
+            pubkey_pem: String::new(),
             notify_only: false,
             check_hours: 6,
         }

@@ -145,9 +145,9 @@ Alle Einstellungen werden ausschließlich im Web-Interface geändert, in Postgre
 |---|---|
 | Cache | Adresse des Cache-Servers (Standard `0.0.0.0:80`), Ordner, maximale Größe (Standard 100 GiB), Slice-Größe (1 MiB), Höchstalter (30 Tage), Aufräum-Intervall |
 | Zugriff | erlaubte Hosts (Allowlist), immer durchgereichte Hosts, Protokoll zum Microsoft-Server |
-| Leistung | gleichzeitige Verbindungen (4000), gleichzeitige Downloads vom Ursprung (128) |
+| Leistung | gleichzeitige Verbindungen (4000), optional Limit je Client-Adresse (Standard 0 = aus), Zeitlimit beim Senden an Clients (120 s, 0 = aus), gleichzeitige Downloads vom Ursprung (128) |
 | Statistik | Umfang des Anfrageprotokolls (aus, nur Fehler, alles außer Treffer, alles) und Aufbewahrung (Anfragen 7, Minutenwerte 30, Details 90, Protokoll 30 Tage) |
-| Update | Repository, Token, Proxy, zusätzliche Zertifizierungsstelle, Prüfintervall, Vorabversionen, automatische Installation, „nur benachrichtigen“ |
+| Update | Repository, Token, Proxy, zusätzliche Zertifizierungsstelle, öffentlicher Schlüssel für die Signaturprüfung (optional), Prüfintervall, Vorabversionen, automatische Installation, „nur benachrichtigen“ |
 | Web-Interface und Anmeldung | Adresse (Standard `0.0.0.0:8080`), HTTPS, Domäne und Domänencontroller, Rollenlisten, Sitzungsdauer, Anmeldung nur über HTTPS |
 | HTTPS | Zertifikatsquelle (Web-Interface, PEM-Dateien, unter Windows der Zertifikatsspeicher des Computers), Zertifikat hochladen oder selbst signieren, HTTPS für das Web-Interface, zusätzlicher HTTPS-Port für den Cache |
 | System | Neustart, Datenbank, Versionen |
@@ -302,8 +302,8 @@ sie beim Laden geprüft; bei Abweichung wird nichts abgelegt. Slices aus ältere
 - GitHub-Token, Update-Proxy, der private Schlüssel des HTTPS-Zertifikats und das Datenbank-Kennwort sind mit AES-256-GCM verschlüsselt; der Schlüssel
   (`secret.key`) liegt im Datenverzeichnis, nur für den Dienst bzw. Administratoren lesbar. Ein Datenbank-Dump allein verrät sie nicht.
 - Die SHA-256-Prüfung schützt vor beschädigten oder unvollständigen Downloads. Sie schützt **nicht**, wenn das Repository oder
-  das GitHub-Konto kompromittiert wird (Paket und Prüfsumme kämen dann vom Angreifer). Eine Signaturprüfung gibt es bisher nicht;
-  Download und API laufen über TLS. Für den Token einen mit minimalen Rechten (nur lesend, nur dieses Repository) verwenden.
+  das GitHub-Konto kompromittiert wird (Paket und Prüfsumme kämen dann vom Angreifer). Dagegen hilft die **optionale
+  Signaturprüfung** (siehe unten); Download und API laufen über TLS. Für den Token einen mit minimalen Rechten (nur lesend, nur dieses Repository) verwenden.
 
 ## Leistung
 
@@ -341,6 +341,22 @@ Web-Interface und Update-Aufruf); ihre Ergebnisse sind sichtbar, blockieren das 
 Standardmäßig laufen die Jobs auf GitHub-gehosteten Runnern (`ubuntu-22.04`, `windows-latest`). Eigene Runner lassen sich über
 Repository-Variablen wählen: `RUNS_ON_LINUX` und `RUNS_ON_WINDOWS` (JSON, z. B. `["self-hosted","linux"]`). `KEEP_PRERELEASES`
 ändert die Anzahl aufbewahrter Vorabversionen.
+
+### Signierte Updates (optional)
+
+Ohne weitere Einrichtung prüft WinCache nur die SHA-256-Prüfsumme. Wer dem Repository bzw. GitHub nicht allein vertrauen will, kann
+Updates zusätzlich signieren lassen (Ed25519, abgetrennte Signatur über `SHA256SUMS`):
+
+1. Schlüsselpaar erzeugen: `openssl genpkey -algorithm ed25519 -out update-signing.pem` (privat) und
+   `openssl pkey -in update-signing.pem -pubout` (öffentlich).
+2. Den **privaten** Schlüssel als Repository-Secret `UPDATE_SIGNING_KEY` hinterlegen. Der Release-Schritt (`packaging/sign-release.sh`)
+   signiert dann `SHA256SUMS` und veröffentlicht `SHA256SUMS.sig`. Ohne das Secret wird nicht signiert, der Build läuft normal durch.
+3. Den **öffentlichen** Schlüssel (PEM) in WinCache unter *Einstellungen › Update* eintragen. WinCache prüft ihn beim Speichern.
+
+Ist ein Schlüssel hinterlegt, installiert WinCache nur noch Releases mit gültiger `SHA256SUMS.sig`; fehlt die Signatur oder passt sie nicht,
+wird das Update abgelehnt (Meldung im Web-Interface). Ist kein Schlüssel hinterlegt, verhält sich der Updater wie bisher. Releases, die vor
+dem Einrichten ohne Signatur gebaut wurden, lassen sich dann nicht mehr einspielen – den Schlüssel erst eintragen, wenn ein signiertes Release
+vorliegt. Die GitHub Actions im Build sind auf Commit-SHAs festgelegt (Dependabot aktualisiert sie).
 
 ### Aus dem Quelltext bauen
 
