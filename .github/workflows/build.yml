@@ -96,7 +96,7 @@ jobs:
           echo "WINCACHE_TEST_PG=postgresql://wctest:wctest@127.0.0.1:5432/postgres" >> "$GITHUB_ENV"
       - name: Integrationstests (Cache, Anmeldung, HTTPS und Update gegen Mock-Server und PostgreSQL)
         run: bash tests/run.sh
-      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-deb
       - name: .deb bauen
